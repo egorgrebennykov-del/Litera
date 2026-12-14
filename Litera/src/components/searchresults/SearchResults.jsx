@@ -3,11 +3,10 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from "reac
 import searchBooks from "../../../utils/searchBooks";
 import { useSearchCache } from "../../context/searchCache";
 import { addToCart, getCart, removeFromCart } from "../../../utils/cart";
-import { getCookieUser, isLoggedIn, isPrivileged } from "../../../utils/auth";
 import BookImage from "../common/BookImage";
 import decodeHtmlEntities from "../../../utils/decodeHtmlEntities";
-import { hasValidImageUrl } from "../../../utils/enhancedImageUrl";
 import { useLanguage } from "../../context/languageContext";
+import { useAuth } from "../../context/AuthContext";
 import "./SearchResults.css";
 
 const loadingMessages = {
@@ -51,6 +50,7 @@ function LoadingMessage({ language }) {
 
 export default function SearchResults() {
   const { language, t } = useLanguage();
+  const { user, isLoggedIn: loggedIn, isPrivileged: isPriv } = useAuth();
   const [params] = useSearchParams();
   const { query: routeQuery } = useParams();
   const navigate = useNavigate();
@@ -64,8 +64,7 @@ export default function SearchResults() {
   const [cartItems, setCartItems] = useState(() => new Map());
   const [quantities, setQuantities] = useState(() => new Map());
   const [pendingUrls, setPendingUrls] = useState(() => new Set());
-  const loggedIn = isLoggedIn();
-  const userId = getCookieUser()?.id;
+  const userId = user?.id;
   const needsCartCheck = loggedIn && Boolean(userId);
   const [cartLoaded, setCartLoaded] = useState(false);
   const [addingUrls, setAddingUrls] = useState(() => new Set());
@@ -179,7 +178,7 @@ export default function SearchResults() {
   }, [needsCartCheck, userId]);
 
   const handleToggleCart = async (book) => {
-    if (!isLoggedIn()) {
+    if (!loggedIn) {
       navigate("/cart");
       return;
     }
@@ -314,7 +313,7 @@ export default function SearchResults() {
             "Дмитриева",
             "Носов",
             "Сказки",
-            "Незнайка",
+            "Булгаков",
             "Гарри Поттер",
             "BUBBLE",
             "АСТ",
@@ -371,7 +370,7 @@ export default function SearchResults() {
                 "Дмитриева",
                 "Носов",
                 "Сказки",
-                "Незнайка",
+                "Булгаков",
                 "Гарри Поттер",
                 "BUBBLE",
                 "АСТ",
@@ -399,14 +398,7 @@ export default function SearchResults() {
       )}
 
       <div className="results__grid">
-        {books
-          .filter(
-            (b) =>
-              b.image &&
-              hasValidImageUrl(b.image) &&
-              imageStatuses.get(b.url) !== "failed",
-          )
-          .map((book, i) => {
+        {books.map((book, i) => {
             const coverLoaded = imageStatuses.get(book.url) === "loaded";
             const cartItem = cartItems.get(book.url);
             const quantity = Math.max(
@@ -415,7 +407,7 @@ export default function SearchResults() {
             );
             const isBusy = addingUrls.has(book.url) || !cartReady;
             const isPending = pendingUrls.has(book.url);
-            const canSeeStore = isPrivileged();
+            const canSeeStore = isPriv;
             return (
               <article
                 className={`results__card ${coverLoaded ? "results__card--cover-loaded" : ""}`}
@@ -436,8 +428,10 @@ export default function SearchResults() {
                     className="results__img"
                     src={book.image}
                     alt={book.title}
+                    title={book.title}
                     author={book.author}
                     publisher={book.publisher}
+                    series={book.series}
                     id={book.id}
                     loading={i < 6 ? "eager" : "lazy"}
                     decoding="async"
@@ -445,11 +439,6 @@ export default function SearchResults() {
                     onLoad={() =>
                       setImageStatuses((current) =>
                         new Map(current).set(book.url, "loaded"),
-                      )
-                    }
-                    onError={() =>
-                      setImageStatuses((current) =>
-                        new Map(current).set(book.url, "failed"),
                       )
                     }
                   />

@@ -150,7 +150,7 @@ export default function Home() {
             </button>
           </form>
 
-          <Link to="/featured" className="button button--secondary home__catalog-btn">
+          <Link to="/catalog" className="button button--secondary home__catalog-btn">
             {t("home.startShopping")}
           </Link>
         </div>

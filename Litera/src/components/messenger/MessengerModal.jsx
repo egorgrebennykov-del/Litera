@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { getCookieUser, isLoggedIn, getProfile } from "../../../utils/auth";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { getProfile } from "../../../utils/auth";
+import { useAuth } from "../../context/AuthContext";
 import {
   getOrCreateInquiry,
   sendInquiryMessage,
@@ -40,8 +41,12 @@ function formatTransferTime(isoStr, lang = "ru") {
 
 export default function MessengerModal({ isOpen, onClose, onUnreadChange }) {
   const { language } = useLanguage();
-  const loggedIn = isLoggedIn();
-  const [currentUser, setCurrentUser] = useState(() => (loggedIn ? getCookieUser() : null));
+  const { user: authUser, isLoggedIn: loggedIn } = useAuth();
+  const [profileOverride, setProfileOverride] = useState(null);
+  const currentUser = useMemo(
+    () => (loggedIn ? (profileOverride || authUser || null) : null),
+    [loggedIn, profileOverride, authUser],
+  );
 
   const [guestEmail, setGuestEmail] = useState(() => {
     return localStorage.getItem(GUEST_EMAIL_KEY) || "";
@@ -112,7 +117,7 @@ export default function MessengerModal({ isOpen, onClose, onUnreadChange }) {
     if (loggedIn && (!currentUser || !currentUser.email)) {
       getProfile()
         .then((p) => {
-          if (p) setCurrentUser(p);
+          if (p) setProfileOverride(p);
         })
         .catch((pErr) => console.warn("Failed to fetch profile in messenger:", pErr));
     }
@@ -128,13 +133,13 @@ export default function MessengerModal({ isOpen, onClose, onUnreadChange }) {
 
     setSendError("");
     try {
-      let activeUser = loggedIn ? (currentUser || getCookieUser()) : null;
+      let activeUser = loggedIn ? (currentUser || authUser) : null;
       if (loggedIn && (!activeUser || !activeUser.email)) {
         try {
           const profile = await getProfile();
           if (profile) {
             activeUser = profile;
-            setCurrentUser(profile);
+            setProfileOverride(profile);
           }
         } catch (pErr) {
           console.warn("Could not load user profile:", pErr);
@@ -323,7 +328,7 @@ export default function MessengerModal({ isOpen, onClose, onUnreadChange }) {
         );
       }
 
-      const activeUser = loggedIn ? (currentUser || getCookieUser()) : null;
+      const activeUser = loggedIn ? (currentUser || authUser) : null;
       const optimisticMsg = {
         id: `opt_${Date.now()}`,
         sender: "user",

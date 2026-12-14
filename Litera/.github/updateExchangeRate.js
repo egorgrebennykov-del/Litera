@@ -3,7 +3,7 @@ import https from "node:https";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { createClient } from "@supabase/supabase-js";
+import { nhostGraphQL } from "../utils/nhostClient.js";
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
@@ -46,18 +46,6 @@ function fetchHttpsText(url) {
 
 async function updateExchangeRate() {
   try {
-    const supabaseUrl =
-      process.env.SUPABASE_URL || "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-    const supabaseSecretKey =
-      process.env.SUPABASE_SECRET_KEY ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      process.env.VITE_SUPABASE_ANON_KEY ||
-      "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-    const supabase = createClient(supabaseUrl, supabaseSecretKey, {
-      auth: { persistSession: false },
-    });
-
     console.log("[ExchangeRate] Fetching transbaltik.ru/pricelists for EUR/RUB rate...");
     const html = await fetchHttpsText("https://www.transbaltik.ru/pricelists");
 
@@ -72,35 +60,46 @@ async function updateExchangeRate() {
 
     console.log(`[ExchangeRate] Detected EUR/RUB rate: ${rate}`);
     const rateDate = new Date().toISOString().split("T")[0];
+    const payload = {
+      base_currency: "EUR",
+      quote_currency: "RUB",
+      rate,
+      rate_date: rateDate,
+      updated_at: new Date().toISOString(),
+    };
 
-    const { data: existing } = await supabase
-      .from("exchange_rate")
-      .select("id")
-      .limit(1);
+    const lookup = await nhostGraphQL(`
+      query LookupExchangeRate {
+        exchange_rate(limit: 1) {
+          id
+        }
+      }
+    `);
+    const existingId = lookup?.exchange_rate?.[0]?.id;
 
-    if (existing && existing.length > 0) {
-      const { error } = await supabase
-        .from("exchange_rate")
-        .update({
-          base_currency: "EUR",
-          quote_currency: "RUB",
-          rate,
-          rate_date: rateDate,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", existing[0].id);
-
-      if (error) throw error;
-      console.log(`[ExchangeRate] Successfully updated exchange rate id ${existing[0].id} to ${rate}`);
+    if (existingId) {
+      await nhostGraphQL(
+        `
+          mutation UpdateExchangeRate($id: uuid!, $_set: exchange_rate_set_input!) {
+            update_exchange_rate_by_pk(pk_columns: { id: $id }, _set: $_set) {
+              id
+            }
+          }
+        `,
+        { id: existingId, _set: payload },
+      );
+      console.log(`[ExchangeRate] Successfully updated exchange rate id ${existingId} to ${rate}`);
     } else {
-      const { error } = await supabase.from("exchange_rate").insert({
-        base_currency: "EUR",
-        quote_currency: "RUB",
-        rate,
-        rate_date: rateDate,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) throw error;
+      await nhostGraphQL(
+        `
+          mutation InsertExchangeRate($object: exchange_rate_insert_input!) {
+            insert_exchange_rate_one(object: $object) {
+              id
+            }
+          }
+        `,
+        { object: payload },
+      );
       console.log(`[ExchangeRate] Successfully inserted new exchange rate row: ${rate}`);
     }
   } catch (err) {

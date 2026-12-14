@@ -1,11 +1,13 @@
 import axios from "axios";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import https from "node:https";
 import path from "node:path";
 import process from "node:process";
+import zlib from "node:zlib";
 
 if (typeof process !== "undefined" && process?.env) {
   process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
@@ -21,10 +23,44 @@ import {
   filterInquiryMessageWithAI,
   translateLiteraDialog,
 } from "./literaAssistantService.js";
-import { sendGuestInquiryEmail } from "./emailService.js";
-import { executeCatalogActionById } from "./catalogActionsService.js";
+import { sendEmailJsEmail } from "./emailJsService.js";
+import { handleEmailSendRoute, handleEmailTestRoute } from "./emailRoutes.js";
+import {
+  handleRestProxy,
+  hasuraGraphQL,
+  computeWeakSha256Etag,
+  matchesIfNoneMatch,
+} from "./hasuraProxy.js";
+import {
+  authorizeRestRequest,
+  getVerifiedSession,
+  requirePrivilegedUser,
+} from "./authGuard.js";
+import { handleAuthRoute } from "./authRoutes.js";
+import { handleOrderRoute } from "./orderRoutes.js";
+import { handleSupportRoute } from "./supportRoutes.js";
+import { handleCatalogRoute } from "./catalogRoutes.js";
+import {
+  extractPartHint,
+  isYandexDiskUrl,
+  resolveYandexDiskImageUrl,
+} from "./yandexDiskImage.js";
+import { enrichBookDescription } from "./bookDescriptionService.js";
+import { isSameOriginRequest } from "./sameOrigin.js";
+import { isExternalAiDisabled, redactPiiForExternalAi } from "./piiRedaction.js";
+import { moderateReview } from "../utils/geminiModeration.js";
+import { localRequestUrl, localWebRequest } from "./localRequest.js";
+import {
+  ROBOTS_TXT_BODY,
+  LLMS_TXT_BODY,
+  applySecurityHeaders,
+  buildDynamicSitemapXml,
+  buildLlmsFullTxt,
+  buildCatalogJson,
+} from "./seoAndSecurity.js";
 import { setHttpAdapter } from "./httpClient.js";
 import { syncTransbaltik } from "../scripts/syncTransbaltikBooks.js";
+import { buildSearchBookPatterns } from "../utils/nhostClient.js";
 
 const defaultHttpsAgent = new https.Agent({ rejectUnauthorized: false });
 setHttpAdapter({
@@ -92,29 +128,134 @@ const ALLOWED_IMAGE_HOSTS = new Set([
   "transbaltik.ru",
   "www.transbaltik.ru",
   "disk.yandex.ru",
+  "disk.360.yandex.ru",
   "downloader.disk.yandex.ru",
   "cloud-api.yandex.net",
+  "avatars.mds.yandex.net",
   "ast.ru",
   "go.ast.ru",
   "cdn.ast.ru",
+  "cdn.eksmo.ru",
   "bubblefiles.storage.yandexcloud.net",
   "covers.openlibrary.org",
 ]);
 const pendingImages = new Map();
 
-function respond(res, status, payload) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify(payload));
+function respond(res, status, payload, req = null, extraHeaders = {}) {
+  const jsonStr = JSON.stringify(payload);
+  const acceptEncoding = String(req?.headers?.["accept-encoding"] || "");
+  if (acceptEncoding.includes("gzip") && jsonStr.length > 1024) {
+    zlib.gzip(jsonStr, (err, compressed) => {
+      if (!err && compressed) {
+        res.writeHead(status, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Encoding": "gzip",
+          Vary: "Accept-Encoding",
+          ...extraHeaders,
+        });
+        res.end(compressed);
+        return;
+      }
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        ...extraHeaders,
+      });
+      res.end(jsonStr);
+    });
+    return;
+  }
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    ...extraHeaders,
+  });
+  res.end(jsonStr);
+}
+
+async function sendWebResponse(res, webRes, req = null) {
+  const headerObj = {};
+  for (const [k, v] of webRes.headers.entries()) {
+    if (k.toLowerCase() === "set-cookie" || k.toLowerCase() === "content-length") {
+      continue;
+    }
+    headerObj[k] = v;
+  }
+  const setCookies =
+    typeof webRes.headers.getSetCookie === "function"
+      ? webRes.headers.getSetCookie()
+      : [];
+  if (setCookies.length > 0) {
+    headerObj["Set-Cookie"] = setCookies;
+  } else {
+    const singleCookie = webRes.headers.get("set-cookie");
+    if (singleCookie) {
+      headerObj["Set-Cookie"] = singleCookie;
+    }
+  }
+
+  const status = webRes.status;
+  if (status === 204 || status === 304 || req?.method === "HEAD") {
+    res.writeHead(status, headerObj);
+    res.end();
+    return;
+  }
+
+  const buf = Buffer.from(await webRes.arrayBuffer());
+  const contentType = String(webRes.headers.get("content-type") || "");
+  const isCompressible =
+    /^text\/|application\/(?:json|xml|javascript)|[+](?:json|xml)/i.test(
+      contentType,
+    );
+  const acceptEncoding = String(req?.headers?.["accept-encoding"] || "");
+  if (isCompressible && buf.length > 1024 && acceptEncoding.includes("gzip")) {
+    zlib.gzip(buf, (err, compressed) => {
+      if (!err && compressed) {
+        headerObj["Content-Encoding"] = "gzip";
+        const existingVary = String(headerObj.vary || headerObj.Vary || "");
+        headerObj.Vary = existingVary
+          ? `${existingVary}, Accept-Encoding`
+          : "Accept-Encoding";
+        res.writeHead(status, headerObj);
+        res.end(compressed);
+        return;
+      }
+      res.writeHead(status, headerObj);
+      res.end(buf);
+    });
+    return;
+  }
+
+  res.writeHead(status, headerObj);
+  res.end(buf);
+}
+
+async function readRawBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_SIZE) {
+      throw new Error("Request body is too large");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
 }
 
 async function readJson(req) {
-  let body = "";
-  for await (const chunk of req) {
-    body += chunk;
-    if (body.length > MAX_BODY_SIZE)
-      throw new Error("Request body is too large");
-  }
-  return JSON.parse(body);
+  const raw = await readRawBody(req);
+  if (!raw.length) return {};
+  return JSON.parse(raw.toString("utf8"));
+}
+
+function makeLocalJsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    },
+  });
 }
 
 function validImageUrl(value) {
@@ -126,31 +267,42 @@ function validImageUrl(value) {
       return validImageUrl(target);
     }
     const url = new URL(value);
-    return url.protocol === "https:" && ALLOWED_IMAGE_HOSTS.has(url.hostname);
+    if (url.protocol !== "https:") return false;
+    const host = url.hostname.toLowerCase();
+    return (
+      ALLOWED_IMAGE_HOSTS.has(host) ||
+      host.endsWith(".downloader.disk.yandex.ru") ||
+      host.endsWith(".storage.yandex.net")
+    );
   } catch {
     return false;
   }
 }
 
-const nodeYandexPreviewCache = new Map();
+async function axiosFetchAdapter(apiUrl) {
+  const res = await axios.get(apiUrl, {
+    timeout: 8000,
+    httpsAgent: defaultHttpsAgent,
+    validateStatus: () => true,
+  });
+  return {
+    ok: res.status >= 200 && res.status < 300,
+    status: res.status,
+    async json() {
+      return res.data;
+    },
+  };
+}
 
-async function fetchSourceImage(sourceUrl) {
+async function fetchSourceImage(sourceUrl, titleHint = "") {
   let currentUrl = sourceUrl;
-  if (currentUrl.includes("disk.yandex.") || currentUrl.includes("disk.360.yandex.")) {
-    const cached = nodeYandexPreviewCache.get(currentUrl);
-    if (cached && Date.now() - cached.time < 12 * 3600 * 1000) {
-      currentUrl = cached.url;
-    } else {
-      try {
-        const yApi = `https://cloud-api.yandex.net/v1/disk/public/resources?public_key=${encodeURIComponent(currentUrl)}&preview_size=L`;
-        const yRes = await axios.get(yApi, { timeout: 8000 });
-        if (yRes.data?.preview || yRes.data?.file) {
-          currentUrl = yRes.data.preview || yRes.data.file;
-          nodeYandexPreviewCache.set(sourceUrl, { url: currentUrl, time: Date.now() });
-        }
-      } catch {
-        // fallback
-      }
+  if (isYandexDiskUrl(currentUrl)) {
+    const resolvedYandex = await resolveYandexDiskImageUrl(currentUrl, {
+      titleHint,
+      fetchImpl: axiosFetchAdapter,
+    });
+    if (resolvedYandex) {
+      currentUrl = resolvedYandex;
     }
   }
   for (let redirects = 0; redirects <= 3; redirects++) {
@@ -169,7 +321,10 @@ async function fetchSourceImage(sourceUrl) {
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Connection: "close",
       },
-      httpsAgent: new https.Agent({ rejectUnauthorized: false, keepAlive: false }),
+      httpsAgent: new https.Agent({
+        rejectUnauthorized: false,
+        keepAlive: false,
+      }),
       validateStatus: (status) => status >= 200 && status < 400,
     });
 
@@ -204,10 +359,11 @@ function resolveOriginalImageUrl(sourceUrl) {
   return target;
 }
 
-async function getEnhancedImage(sourceUrl) {
+async function getEnhancedImage(sourceUrl, titleHint = "") {
   const targetUrl = resolveOriginalImageUrl(sourceUrl);
+  const partHint = extractPartHint(titleHint);
   const cacheKey = createHash("sha256")
-    .update(`sharp-fast-v4:${targetUrl}`)
+    .update(`sharp-fast-v5:${targetUrl}:${partHint}`)
     .digest("hex");
   const cachePath = path.join(IMAGE_CACHE_DIR, `${cacheKey}.webp`);
 
@@ -219,11 +375,13 @@ async function getEnhancedImage(sourceUrl) {
       if (error.code !== "ENOENT") throw error;
     }
 
-    const original = await fetchSourceImage(targetUrl);
-    // Smart upscale small covers with Lanczos3 to 800x1200 without degrading high-res covers
+    const original = await fetchSourceImage(targetUrl, titleHint);
     const metadata = await sharp(original).metadata();
     let sharpPipeline = sharp(original, { limitInputPixels: 40000000 }).rotate();
-    if ((metadata.width && metadata.width < 600) || (metadata.height && metadata.height < 900)) {
+    if (
+      (metadata.width && metadata.width < 600) ||
+      (metadata.height && metadata.height < 900)
+    ) {
       sharpPipeline = sharpPipeline
         .resize({
           width: 800,
@@ -253,16 +411,16 @@ async function getEnhancedImage(sourceUrl) {
 }
 
 async function handleEnhancedImage(req, res) {
-  const sourceUrl = new URL(req.url, "http://localhost").searchParams.get(
-    "url",
-  );
+  const reqUrl = new URL(req.url, "http://localhost");
+  const sourceUrl = reqUrl.searchParams.get("url");
+  const titleHint = reqUrl.searchParams.get("title") || "";
   if (!sourceUrl || !validImageUrl(sourceUrl)) {
-    respond(res, 400, { error: "Unsupported image URL" });
+    respond(res, 400, { error: "Unsupported image URL" }, req);
     return;
   }
 
   try {
-    const image = await getEnhancedImage(sourceUrl);
+    const image = await getEnhancedImage(sourceUrl, titleHint);
     res.writeHead(200, {
       "Content-Type": "image/webp",
       "Cache-Control": "public, max-age=31536000, immutable",
@@ -270,206 +428,462 @@ async function handleEnhancedImage(req, res) {
     res.end(image);
   } catch (error) {
     console.warn(`Could not enhance image ${sourceUrl}: ${error.message}`);
-    respond(res, 502, { error: "Could not load image" });
+    respond(res, 502, { error: "Could not load image" }, req);
   }
 }
 
 const server = createServer(async (req, res) => {
-  if (req.method === "GET" && req.url?.startsWith("/api/enhance-image?")) {
+  const urlObj = new URL(req.url || "/", "http://127.0.0.1");
+  const { pathname } = urlObj;
+  const method = (req.method || "GET").toUpperCase();
+
+  // Shared Catalog & Facets routes
+  if (pathname === "/api/catalog" || pathname === "/api/catalog/facets") {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const reqUrl = localRequestUrl(req);
+      const webRes = await handleCatalogRoute(
+        webReq,
+        process.env,
+        reqUrl,
+        makeLocalJsonResponse,
+      );
+      if (webRes) {
+        await sendWebResponse(res, webRes, req);
+        return;
+      }
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+      return;
+    }
+  }
+
+  // Shared PostgREST -> Hasura proxy with authGuard + ETag + 304
+  if (
+    pathname.startsWith("/rest/v1/") ||
+    pathname.startsWith("/api/rest/v1/")
+  ) {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const authz = await authorizeRestRequest(webReq, process.env);
+      if (authz.response) {
+        await sendWebResponse(res, authz.response, req);
+        return;
+      }
+      const restResponse = await handleRestProxy(
+        authz.request || webReq,
+        process.env,
+      );
+      await sendWebResponse(res, restResponse, req);
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+    }
+    return;
+  }
+
+  // Shared Auth & Admin Users routes
+  if (pathname.startsWith("/api/auth/") || pathname === "/api/admin/users") {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const reqUrl = localRequestUrl(req);
+      const webRes = await handleAuthRoute(
+        webReq,
+        process.env,
+        reqUrl,
+        makeLocalJsonResponse,
+      );
+      if (webRes) {
+        await sendWebResponse(res, webRes, req);
+        return;
+      }
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+      return;
+    }
+  }
+
+  // Shared Order creation & admin status routes
+  if (pathname === "/api/orders" || pathname === "/api/admin/orders/status") {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const reqUrl = localRequestUrl(req);
+      const webRes = await handleOrderRoute(
+        webReq,
+        process.env,
+        reqUrl,
+        null,
+        makeLocalJsonResponse,
+      );
+      if (webRes) {
+        await sendWebResponse(res, webRes, req);
+        return;
+      }
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+      return;
+    }
+  }
+
+  // Shared Support Inquiry routes
+  if (pathname.startsWith("/api/support/inquiry")) {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const reqUrl = localRequestUrl(req);
+      const webRes = await handleSupportRoute(
+        webReq,
+        process.env,
+        reqUrl,
+        makeLocalJsonResponse,
+      );
+      if (webRes) {
+        await sendWebResponse(res, webRes, req);
+        return;
+      }
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+      return;
+    }
+  }
+
+  // Shared Transactional Email routes
+  if (
+    method === "POST" &&
+    (pathname === "/api/email/send" || pathname === "/api/email/test")
+  ) {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const webRes =
+        pathname === "/api/email/test"
+          ? await handleEmailTestRoute(webReq, process.env, makeLocalJsonResponse)
+          : await handleEmailSendRoute(
+              webReq,
+              process.env,
+              makeLocalJsonResponse,
+            );
+      await sendWebResponse(res, webRes, req);
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+    }
+    return;
+  }
+
+  // SEO & AI Discovery endpoints
+  if ((method === "GET" || method === "HEAD") && pathname === "/robots.txt") {
+    const headers = new Headers({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=3600",
+    });
+    applySecurityHeaders(headers);
+    await sendWebResponse(
+      res,
+      new Response(method === "HEAD" ? null : ROBOTS_TXT_BODY, {
+        status: 200,
+        headers,
+      }),
+      req,
+    );
+    return;
+  }
+
+  if ((method === "GET" || method === "HEAD") && pathname === "/llms.txt") {
+    const headers = new Headers({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=3600",
+    });
+    applySecurityHeaders(headers);
+    await sendWebResponse(
+      res,
+      new Response(method === "HEAD" ? null : LLMS_TXT_BODY, {
+        status: 200,
+        headers,
+      }),
+      req,
+    );
+    return;
+  }
+
+  if ((method === "GET" || method === "HEAD") && pathname === "/llms-full.txt") {
+    const md = await buildLlmsFullTxt(process.env);
+    const headers = new Headers({
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "public, max-age=1800, stale-while-revalidate=86400",
+    });
+    applySecurityHeaders(headers);
+    await sendWebResponse(
+      res,
+      new Response(method === "HEAD" ? null : md, { status: 200, headers }),
+      req,
+    );
+    return;
+  }
+
+  if ((method === "GET" || method === "HEAD") && pathname === "/catalog.json") {
+    const payload = JSON.stringify(await buildCatalogJson(process.env));
+    const headers = new Headers({
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=1800, stale-while-revalidate=86400",
+    });
+    applySecurityHeaders(headers);
+    await sendWebResponse(
+      res,
+      new Response(method === "HEAD" ? null : payload, { status: 200, headers }),
+      req,
+    );
+    return;
+  }
+
+  if ((method === "GET" || method === "HEAD") && pathname === "/sitemap.xml") {
+    const xml = await buildDynamicSitemapXml(process.env);
+    const headers = new Headers({
+      "Content-Type": "application/xml; charset=utf-8",
+      "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+    });
+    applySecurityHeaders(headers);
+    await sendWebResponse(
+      res,
+      new Response(method === "HEAD" ? null : xml, { status: 200, headers }),
+      req,
+    );
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/enhance-image") {
     await handleEnhancedImage(req, res);
     return;
   }
-  if (req.method === "GET" && req.url === "/api/catalog-status") {
+
+  if (method === "GET" && pathname === "/api/catalog-status") {
     try {
       const statusFile = path.resolve(appDir, "public", "catalog-status.json");
       const content = await readFile(statusFile, "utf8");
-      respond(res, 200, JSON.parse(content));
+      respond(res, 200, JSON.parse(content), req);
     } catch {
-      respond(res, 200, {
-        latest_catalog_update: "2026-10-30 16:44:35",
-        total_catalogs: 210,
-      });
-    }
-    return;
-  }
-  if (req.method === "POST" && req.url === "/api/sync-transbaltik") {
-    try {
-      const result = await syncTransbaltik();
-      respond(res, 200, { success: true, ...result });
-    } catch (err) {
-      console.warn("Manual sync-transbaltik error:", err.message);
-      respond(res, 500, { error: err.message });
-    }
-    return;
-  }
-  if (req.method === "GET" && req.url?.startsWith("/api/search-books?")) {
-    const q = new URL(req.url, "http://localhost").searchParams.get("q") ?? "";
-    try {
-      const clean = encodeURIComponent(`*${q.trim()}*`);
-      const targetUrl = q.trim()
-        ? `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&image=not.is.null&or=(name.ilike.${clean},publisher.ilike.${clean})&order=id.asc&limit=100`
-        : `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&image=not.is.null&order=id.asc&limit=100`;
-      const sRes = await fetch(targetUrl, {
-        headers: {
-          apikey: "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-          Authorization: "Bearer sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
+      respond(
+        res,
+        200,
+        {
+          latest_catalog_update: "2026-10-30 16:44:35",
+          total_catalogs: 210,
         },
-      });
-      const rows = sRes.ok ? await sRes.json() : [];
-      respond(res, 200, { products: rows });
-    } catch (error) {
-      respond(res, 500, { error: error.message });
+        req,
+      );
     }
-    return;
-  }
-  if (req.method === "GET" && req.url?.startsWith("/api/book-details?")) {
-    const sp = new URL(req.url, "http://localhost").searchParams;
-    const id = sp.get("id");
-    try {
-      const targetUrl = id
-        ? `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&id=eq.${id}&limit=1`
-        : `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&limit=1`;
-      const sRes = await fetch(targetUrl, {
-        headers: {
-          apikey: "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-          Authorization: "Bearer sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-        },
-      });
-      const rows = sRes.ok ? await sRes.json() : [];
-      respond(res, 200, { product: rows[0] || null });
-    } catch (error) {
-      respond(res, 500, { error: error.message });
-    }
-    return;
-  }
-  if (req.method === "GET" && req.url?.startsWith("/api/auth/find-by-email?")) {
-    const sp = new URL(req.url, "http://localhost").searchParams;
-    const email = (sp.get("email") || "").trim().toLowerCase();
-    const includePassword = sp.get("includePassword") === "1";
-    if (!email) {
-      respond(res, 400, { error: "Missing email" });
-      return;
-    }
-    try {
-      const secretKey =
-        process.env.SUPABASE_SECRET_KEY ||
-        process.env.VITE_SUPABASE_ANON_KEY;
-      const supabaseUrl =
-        process.env.SUPABASE_URL ||
-        process.env.VITE_SUPABASE_URL ||
-        "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-      const selectFields = includePassword
-        ? "id,firstName,lastName,email,password_hash,status,role"
-        : "id,firstName,lastName,email,status,role";
-      const targetUrl = `${supabaseUrl}/rest/v1/user?select=${selectFields}&email=ilike.${encodeURIComponent(email)}&limit=1`;
-      const sRes = await fetch(targetUrl, {
-        headers: {
-          apikey: secretKey,
-          Authorization: `Bearer ${secretKey}`,
-        },
-      });
-      const rows = sRes.ok ? await sRes.json() : [];
-      respond(res, 200, { user: rows[0] || null });
-    } catch (err) {
-      respond(res, 500, { error: err.message });
-    }
-    return;
-  }
-  if (req.method === "POST" && req.url === "/api/auth/register") {
-    try {
-      const body = await readJson(req);
-      const {
-        firstName,
-        lastName,
-        email,
-        password_hash,
-        phone,
-        status = "user",
-        role = ["user"],
-      } = body || {};
-      if (!email || !password_hash) {
-        respond(res, 400, { error: "Missing required fields" });
-        return;
-      }
-      const secretKey =
-        process.env.SUPABASE_SECRET_KEY ||
-        process.env.VITE_SUPABASE_ANON_KEY;
-      const supabaseUrl =
-        process.env.SUPABASE_URL ||
-        process.env.VITE_SUPABASE_URL ||
-        "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-      const targetUrl = `${supabaseUrl}/rest/v1/user`;
-      const sRes = await fetch(targetUrl, {
-        method: "POST",
-        headers: {
-          apikey: secretKey,
-          Authorization: `Bearer ${secretKey}`,
-          "Content-Type": "application/json",
-          Prefer: "return=representation",
-        },
-        body: JSON.stringify({
-          firstName: (firstName || "").trim(),
-          lastName: (lastName || "").trim(),
-          email: email.trim().toLowerCase(),
-          password_hash,
-          phone: Array.isArray(phone) ? phone : phone ? [phone] : [],
-          status,
-          role,
-        }),
-      });
-      if (
-        sRes.status === 409 ||
-        (await sRes.clone().text().catch(() => "")).includes("23505")
-      ) {
-        respond(res, 409, { error: "This email is already registered" });
-        return;
-      }
-      if (!sRes.ok) {
-        const errText = await sRes.text().catch(() => "");
-        respond(res, 500, { error: "Could not create account", details: errText });
-        return;
-      }
-      const rows = await sRes.json();
-      respond(res, 200, { success: true, user: rows[0] || null });
-    } catch (err) {
-      respond(res, 500, { error: err.message });
-    }
-    return;
-  }
-  if (req.method === "GET" && req.url === "/health") {
-    respond(res, 200, { ok: true });
-    return;
-  }
-  if (req.method === "POST" && req.url === "/api/warmup") {
-    try {
-      await warmupImageModel();
-      respond(res, 200, { ready: true });
-    } catch (error) {
-      console.error("Image model warmup failed:", error.message);
-      respond(res, 503, { error: "Image model is unavailable" });
-    }
-    return;
-  }
-  if (req.method === "GET" && req.url === "/api/actions-status") {
-    respond(res, 200, { actions: actionStatuses });
     return;
   }
 
-  if (req.method === "POST" && req.url === "/api/run-action") {
+  if (method === "POST" && pathname === "/api/sync-transbaltik") {
     try {
-      const body = await readJson(req);
+      const webReq = await localWebRequest(req, readRawBody);
+      if (!isSameOriginRequest(webReq)) {
+        respond(res, 403, { error: "Forbidden: cross-origin request" }, req);
+        return;
+      }
+      const auth = await requirePrivilegedUser(webReq, process.env);
+      if (auth.response) {
+        await sendWebResponse(res, auth.response, req);
+        return;
+      }
+      const result = await syncTransbaltik();
+      respond(res, 200, { success: true, ...result }, req);
+    } catch (err) {
+      console.warn("Manual sync-transbaltik error:", err.message);
+      respond(res, 500, { error: err.message }, req);
+    }
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/search-books") {
+    const q = urlObj.searchParams.get("q") ?? "";
+    try {
+      let rows = [];
+      if (q.trim()) {
+        const { mainPatterns, extraPatterns } = buildSearchBookPatterns(q);
+        const data = await hasuraGraphQL(
+          process.env,
+          `query ServerSearchBooks($pats: String!, $extra: String!) {
+            search_books(
+              args: {
+                p_patterns_json: $pats
+                p_extra_patterns_json: $extra
+                p_require_image: true
+                p_limit: 150
+              }
+            ) {
+              id name price publisher image info
+            }
+          }`,
+          {
+            pats: JSON.stringify(mainPatterns),
+            extra: JSON.stringify(extraPatterns),
+          },
+        );
+        rows = data?.search_books || [];
+      } else {
+        const data = await hasuraGraphQL(
+          process.env,
+          `query ServerListBooks {
+            books(where: { image: { _is_null: false } }, order_by: { id: asc }, limit: 100) {
+              id name price publisher image info
+            }
+          }`,
+        );
+        rows = data?.books || [];
+      }
+
+      const payload = { products: rows };
+      const bodyStr = JSON.stringify(payload);
+      const etag = await computeWeakSha256Etag(bodyStr);
+      const cacheControl =
+        "public, max-age=60, s-maxage=300, stale-while-revalidate=1800";
+      if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+        res.writeHead(304, { "Cache-Control": cacheControl, ETag: etag });
+        res.end();
+        return;
+      }
+      respond(res, 200, payload, req, {
+        "Cache-Control": cacheControl,
+        ETag: etag,
+      });
+    } catch (error) {
+      respond(res, 500, { error: error.message }, req);
+    }
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/book-details") {
+    const id = urlObj.searchParams.get("id");
+    try {
+      let product = null;
+      if (id && /^\d+$/.test(String(id).trim())) {
+        const data = await hasuraGraphQL(
+          process.env,
+          `query ServerBookDetails($id: bigint!) {
+            books_by_pk(id: $id) {
+              id name price publisher image info
+            }
+          }`,
+          { id: Number(id) },
+        );
+        product = data?.books_by_pk || null;
+      } else if (!id) {
+        const data = await hasuraGraphQL(
+          process.env,
+          `query ServerFirstBook {
+            books(limit: 1) {
+              id name price publisher image info
+            }
+          }`,
+        );
+        product = data?.books?.[0] || null;
+      }
+
+      if (product) {
+        product = await enrichBookDescription(product, process.env, {
+          persist: true,
+        });
+      }
+
+      const payload = { product };
+      const bodyStr = JSON.stringify(payload);
+      const etag = await computeWeakSha256Etag(bodyStr);
+      const cacheControl =
+        "public, max-age=60, s-maxage=300, stale-while-revalidate=1800";
+      if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+        res.writeHead(304, { "Cache-Control": cacheControl, ETag: etag });
+        res.end();
+        return;
+      }
+      respond(res, 200, payload, req, {
+        "Cache-Control": cacheControl,
+        ETag: etag,
+      });
+    } catch (error) {
+      respond(res, 500, { error: error.message }, req);
+    }
+    return;
+  }
+
+  if (method === "GET" && pathname === "/health") {
+    respond(res, 200, { ok: true, store: "Litera" }, req);
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/moderate-feedback") {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      if (!isSameOriginRequest(webReq)) {
+        respond(res, 403, { error: "Forbidden: cross-origin request" }, req);
+        return;
+      }
+      const session = await getVerifiedSession(webReq, process.env);
+      if (!session) {
+        respond(res, 401, { error: "Authentication required" }, req);
+        return;
+      }
+      const body = await webReq.json().catch(() => null);
+      const rawText = typeof body?.text === "string" ? body.text.trim().slice(0, 4000) : "";
+      const safeText = isExternalAiDisabled(process.env)
+        ? rawText
+        : redactPiiForExternalAi(rawText);
+      const result = await moderateReview(safeText, process.env);
+      respond(res, 200, result, req);
+    } catch (error) {
+      respond(res, 500, { error: error.message }, req);
+    }
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/warmup") {
+    try {
+      await warmupImageModel();
+      respond(res, 200, { ready: true }, req);
+    } catch (error) {
+      console.error("Image model warmup failed:", error.message);
+      respond(res, 503, { error: "Image model is unavailable" }, req);
+    }
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/actions-status") {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      const auth = await requirePrivilegedUser(webReq, process.env);
+      if (auth.response) {
+        await sendWebResponse(res, auth.response, req);
+        return;
+      }
+      respond(res, 200, { actions: actionStatuses }, req);
+    } catch (error) {
+      respond(res, 400, { error: error.message }, req);
+    }
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/run-action") {
+    try {
+      const webReq = await localWebRequest(req, readRawBody);
+      if (!isSameOriginRequest(webReq)) {
+        respond(res, 403, { error: "Forbidden: cross-origin request" }, req);
+        return;
+      }
+      const auth = await requirePrivilegedUser(webReq, process.env);
+      if (auth.response) {
+        await sendWebResponse(res, auth.response, req);
+        return;
+      }
+
+      const body = await webReq.json().catch(() => ({}));
       const actionId = body.actionId;
       const action = ACTIONS[actionId];
       if (!action) {
-        respond(res, 400, { error: `Unknown action: ${actionId}` });
+        respond(res, 400, { error: `Unknown action: ${actionId}` }, req);
         return;
       }
       if (actionStatuses[actionId]?.status === "running") {
-        respond(res, 409, { error: "Action is already running" });
+        respond(res, 409, { error: "Action is already running" }, req);
         return;
       }
 
-      // If GITHUB_TOKEN is available, try dispatching to GitHub Actions
       const githubToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
       if (githubToken && !body.forceLocal) {
         try {
@@ -493,18 +907,25 @@ const server = createServer(async (req, res) => {
             method: "github",
             output: `[${new Date().toLocaleTimeString()}] Successfully dispatched workflow ${action.workflowFile} to GitHub Actions!`,
           };
-          respond(res, 200, {
-            success: true,
-            method: "github",
-            message: `Dispatched ${action.name} to GitHub Actions`,
-          });
+          respond(
+            res,
+            200,
+            {
+              success: true,
+              method: "github",
+              message: `Dispatched ${action.name} to GitHub Actions`,
+            },
+            req,
+          );
           return;
         } catch (ghErr) {
-          console.warn("GitHub Actions dispatch failed, running locally:", ghErr?.response?.data || ghErr.message);
+          console.warn(
+            "GitHub Actions dispatch failed, running locally:",
+            ghErr?.response?.data || ghErr.message,
+          );
         }
       }
 
-      // Local execution fallback
       const scriptPath = path.resolve(appDir, ".github", action.script);
       actionStatuses[actionId] = {
         status: "running",
@@ -540,11 +961,13 @@ const server = createServer(async (req, res) => {
         actionStatuses[actionId].finishedAt = finishedAt;
         if (code === 0) {
           actionStatuses[actionId].status = "success";
-          actionStatuses[actionId].output += `\n[${new Date().toLocaleTimeString()}] ${action.name} completed successfully (exit code 0).\n`;
+          actionStatuses[actionId].output +=
+            `\n[${new Date().toLocaleTimeString()}] ${action.name} completed successfully (exit code 0).\n`;
         } else {
           actionStatuses[actionId].status = "error";
           actionStatuses[actionId].error = `Exited with code ${code}`;
-          actionStatuses[actionId].output += `\n[${new Date().toLocaleTimeString()}] Error: ${action.name} exited with code ${code}.\n`;
+          actionStatuses[actionId].output +=
+            `\n[${new Date().toLocaleTimeString()}] Error: ${action.name} exited with code ${code}.\n`;
         }
       });
 
@@ -552,23 +975,29 @@ const server = createServer(async (req, res) => {
         actionStatuses[actionId].status = "error";
         actionStatuses[actionId].finishedAt = new Date().toISOString();
         actionStatuses[actionId].error = err.message;
-        actionStatuses[actionId].output += `\n[${new Date().toLocaleTimeString()}] Process error: ${err.message}\n`;
+        actionStatuses[actionId].output +=
+          `\n[${new Date().toLocaleTimeString()}] Process error: ${err.message}\n`;
       });
 
-      respond(res, 200, {
-        success: true,
-        method: "local",
-        status: "running",
-        message: `Action ${action.name} started`,
-      });
+      respond(
+        res,
+        200,
+        {
+          success: true,
+          method: "local",
+          status: "running",
+          message: `Action ${action.name} started`,
+        },
+        req,
+      );
     } catch (err) {
       console.error("Failed to run action:", err);
-      respond(res, 500, { error: err.message });
+      respond(res, 500, { error: err.message }, req);
     }
     return;
   }
 
-  if (req.method === "POST" && req.url === "/api/litera-chat") {
+  if (method === "POST" && pathname === "/api/litera-chat") {
     try {
       const body = await readJson(req);
       const isSse = req.headers.accept?.includes("text/event-stream");
@@ -591,156 +1020,158 @@ const server = createServer(async (req, res) => {
       }
 
       const result = await processLiteraChat(body);
-      respond(res, 200, result);
+      respond(res, 200, result, req);
     } catch (err) {
       console.error("Failed to process Litera chat:", err);
-      respond(res, 500, {
-        error: "Litera assistant failed to respond",
-        message: err.message,
-      });
+      respond(
+        res,
+        500,
+        {
+          error: "Litera assistant failed to respond",
+          message: err.message,
+        },
+        req,
+      );
     }
     return;
   }
 
-  if (req.method === "POST" && req.url === "/api/send-inquiry-email") {
+  if (method === "POST" && pathname === "/api/send-inquiry-email") {
     try {
-      const body = await readJson(req);
-      const { to, userName, subject, text, adminName } = body || {};
-      if (!to || !text) {
-        respond(res, 400, { error: "Missing required fields: to, text" });
+      const webReq = await localWebRequest(req, readRawBody);
+      if (!isSameOriginRequest(webReq)) {
+        respond(res, 403, { error: "Forbidden: cross-origin request" }, req);
         return;
       }
-      const result = await sendGuestInquiryEmail({
+      const auth = await requirePrivilegedUser(webReq, process.env);
+      if (auth.response) {
+        await sendWebResponse(res, auth.response, req);
+        return;
+      }
+      const body = await webReq.json().catch(() => ({}));
+      const { to, userName, subject, text, adminName } = body || {};
+      if (!to || !text) {
+        respond(res, 400, { error: "Missing required fields: to, text" }, req);
+        return;
+      }
+      const result = await sendEmailJsEmail({
         to,
-        userName,
-        subject,
-        text,
-        adminName,
+        template: "inquiry_reply",
+        data: { userName, adminName, subject, text, language: "ru" },
+        env: process.env,
       });
-      respond(res, 200, { success: true, result });
+      if (!result.success) {
+        respond(
+          res,
+          result.statusCode || 502,
+          { error: result.error || "Failed to send inquiry email" },
+          req,
+        );
+        return;
+      }
+      respond(res, 200, { success: true, result }, req);
     } catch (err) {
       console.error("Failed to send inquiry email:", err);
-      respond(res, 500, {
-        error: "Failed to send inquiry email",
-        message: err.message,
-      });
+      respond(
+        res,
+        500,
+        {
+          error: "Failed to send inquiry email",
+          message: err.message,
+        },
+        req,
+      );
     }
     return;
   }
 
-  if (req.method === "POST" && req.url === "/api/litera-translate") {
+  if (method === "POST" && pathname === "/api/litera-translate") {
     try {
       const body = await readJson(req);
       const result = await translateLiteraDialog({
         messages: body?.messages,
         targetLanguage: body?.targetLanguage,
       });
-      respond(res, 200, result);
+      respond(res, 200, result, req);
     } catch (err) {
       console.error("Failed to translate Litera dialog:", err);
-      respond(res, 500, { translations: [], error: err.message });
+      respond(res, 500, { translations: [], error: err.message }, req);
     }
     return;
   }
 
-  if (req.method === "POST" && req.url === "/api/filter-inquiry-message") {
+  if (method === "POST" && pathname === "/api/filter-inquiry-message") {
     try {
       const body = await readJson(req);
       const { text, language } = body || {};
       const result = await filterInquiryMessageWithAI({ text, language });
-      respond(res, 200, result);
+      respond(res, 200, result, req);
     } catch (err) {
       console.error("Failed to filter inquiry message:", err);
-      respond(res, 500, {
-        allowed: false,
-        reason: "Ошибка проверки сообщения. Пожалуйста, попробуйте еще раз.",
-        message: err.message,
-      });
+      respond(
+        res,
+        500,
+        {
+          allowed: false,
+          reason:
+            "Ошибка проверки сообщения. Пожалуйста, попробуйте еще раз.",
+          message: err.message,
+        },
+        req,
+      );
     }
     return;
   }
 
-  if (req.method !== "POST" || req.url !== "/api/dedupe-books") {
-    respond(res, 404, { error: "Not found" });
+  if (method === "POST" && pathname === "/api/dedupe-books") {
+    try {
+      const body = await readJson(req);
+      if (!Array.isArray(body.books) || body.books.length > 150) {
+        respond(res, 400, { error: "Expected up to 150 books" }, req);
+        return;
+      }
+      if (
+        body.books.some(
+          (book) =>
+            !book ||
+            typeof book.title !== "string" ||
+            typeof book.store !== "string" ||
+            !validImageUrl(book.image),
+        )
+      ) {
+        respond(
+          res,
+          400,
+          { error: "Books contain invalid image URLs or fields" },
+          req,
+        );
+        return;
+      }
+
+      const books = await dedupeBooks(body.books, String(body.query ?? ""));
+      respond(res, 200, { books }, req);
+    } catch (error) {
+      console.error("Book cover comparison failed:", error.message);
+      respond(res, 500, { error: "Could not compare book covers" }, req);
+    }
     return;
   }
 
-  try {
-    const body = await readJson(req);
-    if (!Array.isArray(body.books) || body.books.length > 150) {
-      respond(res, 400, { error: "Expected up to 150 books" });
-      return;
-    }
-    if (
-      body.books.some(
-        (book) =>
-          !book ||
-          typeof book.title !== "string" ||
-          typeof book.store !== "string" ||
-          !validImageUrl(book.image),
-      )
-    ) {
-      respond(res, 400, {
-        error: "Books contain invalid image URLs or fields",
-      });
-      return;
-    }
-
-    const books = await dedupeBooks(body.books, String(body.query ?? ""));
-    respond(res, 200, { books });
-  } catch (error) {
-    console.error("Book cover comparison failed:", error.message);
-    respond(res, 500, { error: "Could not compare book covers" });
+  // SPA fallback when serving built dist locally
+  const indexPath = path.join(appDir, "dist", "index.html");
+  if (
+    method === "GET" &&
+    !pathname.startsWith("/api") &&
+    fs.existsSync(indexPath)
+  ) {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    fs.createReadStream(indexPath).pipe(res);
+    return;
   }
+
+  respond(res, 404, { error: "Not found" }, req);
 });
 
-async function runAutoCatalogActions() {
-  const order = [
-    "update-exchange-rate",
-    "update-discounts",
-    "update-new-books",
-    "update-book-picks",
-    "update-home-books",
-  ];
-  for (const id of order) {
-    const action = ACTIONS[id];
-    if (!action || actionStatuses[id]?.status === "running") continue;
-    const startedAt = new Date().toISOString();
-    actionStatuses[id] = {
-      status: "running",
-      startedAt,
-      lastRun: startedAt,
-      method: "auto",
-      output: `[${new Date().toLocaleTimeString()}] Auto-running ${action.name}...\n`,
-      error: null,
-    };
-    try {
-      const summary = await executeCatalogActionById(id);
-      const finishedAt = new Date().toISOString();
-      actionStatuses[id] = {
-        status: "success",
-        startedAt,
-        finishedAt,
-        lastRun: finishedAt,
-        method: "auto",
-        output: `[${new Date().toLocaleTimeString()}] ${summary}\n`,
-        error: null,
-      };
-    } catch (err) {
-      const finishedAt = new Date().toISOString();
-      actionStatuses[id] = {
-        status: "error",
-        startedAt,
-        finishedAt,
-        lastRun: finishedAt,
-        method: "auto",
-        output: `[${new Date().toLocaleTimeString()}] Error: ${err.message}\n`,
-        error: err.message,
-      };
-    }
-  }
-}
-
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`Book cover comparison API listening on ${PORT}`);
+  console.log(`Litera API listening on ${PORT}`);
 });

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Component, lazy, Suspense, useEffect, useState } from "react";
 import {
   Routes,
   Route,
@@ -10,15 +10,190 @@ import Footer from "./components/footer/Footer";
 import Header from "./components/header/Header";
 import Home from "./components/home/Home";
 import Search from "./components/search/Search";
-import { isLoggedIn } from "../utils/auth";
 import { useAuth } from "./context/AuthContext";
 import { getCookie, setCookie } from "../utils/cookies";
 import getBookPicks from "../utils/getBookPicks";
-import getDiscountSnapshot from "../utils/getDiscountSnapshot";
-import getNewBooks from "../utils/getNewBooks";
 import getExchangeRate from "../utils/getExchangeRate";
 import getHomepageBooks from "../utils/getHomepageBooks";
 import { fetchActiveAnnouncements } from "../utils/announcements";
+
+const SITE_ORIGIN = "https://litera.egor-grebennykov.workers.dev";
+const DEFAULT_SEO_DESC =
+  "Онлайн-магазин книг на русском языке Litera: художественная литература, детские книги, бизнес и классика с доставкой по Европе.";
+
+const ROUTE_SEO = {
+  "/": {
+    title: "Litera — Книги на русском языке в Европе",
+    description: DEFAULT_SEO_DESC,
+  },
+  "/catalog": {
+    title: "Каталог книг — Litera",
+    description:
+      "Полный каталог книг на русском языке в магазине Litera: фильтрация по цене, издательству, году издания, жанру и поиск по названию.",
+  },
+  "/featured": {
+    title: "Подборки книг — Litera",
+    description: "Рекомендуемые книги и популярные подборки в каталоге Litera.",
+  },
+  "/search": {
+    title: "Поиск книг — Litera",
+    description: "Поиск по каталогу книг, авторам, издательствам и ISBN в магазине Litera.",
+  },
+  "/contacts": {
+    title: "Контакты — Litera",
+    description: "Свяжитесь со службой поддержки онлайн-магазина книг Litera.",
+  },
+  "/login": { title: "Вход — Litera", noindex: true },
+  "/sign-up": { title: "Регистрация — Litera", noindex: true },
+  "/join": { title: "Присоединиться — Litera", noindex: true },
+  "/profile": { title: "Профиль — Litera", noindex: true },
+  "/orders": { title: "Мои заказы — Litera", noindex: true },
+  "/cart": { title: "Корзина — Litera", noindex: true },
+  "/checkout": { title: "Оформление заказа — Litera", noindex: true },
+  "/privileged": { title: "Панель администратора — Litera", noindex: true },
+  "/admin": { title: "Панель администратора — Litera", noindex: true },
+  "/404": { title: "Страница не найдена — Litera", noindex: true },
+};
+
+const NOINDEX_PATH_RE =
+  /^\/(?:login|sign-up|join|profile|orders|cart|checkout|privileged|admin|404)(?:\/|$)/i;
+
+function upsertHeadMeta(attrName, attrValue, content) {
+  if (typeof document === "undefined") return;
+  let el = document.head.querySelector(`meta[${attrName}="${attrValue}"]`);
+  if (!el) {
+    el = document.createElement("meta");
+    el.setAttribute(attrName, attrValue);
+    document.head.appendChild(el);
+  }
+  el.setAttribute("content", content);
+}
+
+function upsertCanonicalLink(href) {
+  if (typeof document === "undefined") return;
+  let link = document.head.querySelector('link[rel="canonical"]');
+  if (!link) {
+    link = document.createElement("link");
+    link.setAttribute("rel", "canonical");
+    document.head.appendChild(link);
+  }
+  link.setAttribute("href", href);
+}
+
+function lazyWithRetry(loader, chunkKey) {
+  return lazy(async () => {
+    try {
+      const mod = await loader();
+      if (typeof window !== "undefined") {
+        window.sessionStorage?.removeItem(`litera_chunk_reload_${chunkKey}`);
+      }
+      return mod;
+    } catch (firstErr) {
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        const mod = await loader();
+        if (typeof window !== "undefined") {
+          window.sessionStorage?.removeItem(`litera_chunk_reload_${chunkKey}`);
+        }
+        return mod;
+      } catch (secondErr) {
+        if (typeof window !== "undefined" && window.sessionStorage) {
+          const storageKey = `litera_chunk_reload_${chunkKey}`;
+          if (!window.sessionStorage.getItem(storageKey)) {
+            window.sessionStorage.setItem(storageKey, "1");
+            window.location.reload();
+            return new Promise(() => {});
+          }
+        }
+        throw secondErr || firstErr;
+      }
+    }
+  });
+}
+
+class RouteErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <section className="section container" style={{ textAlign: "center", padding: "5rem 1.5rem" }}>
+          <h1 className="section__title">Не удалось загрузить страницу</h1>
+          <p style={{ marginBottom: "1.5rem" }}>
+            Возможно, соединение прервалось или вышла новая версия сайта.
+          </p>
+          <div style={{ display: "flex", gap: "1rem", justifyContent: "center", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="button"
+              onClick={() => window.location.reload()}
+            >
+              Обновить страницу
+            </button>
+            <a href="/" className="button">
+              На главную
+            </a>
+          </div>
+        </section>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function DeferredAssistant() {
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    if (ready || typeof window === "undefined") return undefined;
+    let activated = false;
+    const activate = () => {
+      if (activated) return;
+      activated = true;
+      setReady(true);
+      events.forEach((ev) => window.removeEventListener(ev, activate));
+    };
+    const events = ["pointerdown", "keydown", "touchstart", "scroll"];
+    events.forEach((ev) => window.addEventListener(ev, activate, { passive: true, once: true }));
+
+    let idleId = null;
+    const timer = setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(activate, { timeout: 2500 });
+      } else {
+        activate();
+      }
+    }, 1500);
+
+    return () => {
+      clearTimeout(timer);
+      if (idleId !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+      events.forEach((ev) => window.removeEventListener(ev, activate));
+    };
+  }, [ready]);
+
+  if (!ready) return null;
+  return (
+    <Suspense fallback={null}>
+      <LiteraAssistant />
+    </Suspense>
+  );
+}
 
 // Immediately warm critical homepage data as soon as the bundle loads
 if (typeof window !== "undefined") {
@@ -27,10 +202,8 @@ if (typeof window !== "undefined") {
   getExchangeRate().catch(() => {});
 }
 
+const loadCatalog = () => import("./components/catalog/Catalog");
 const loadFeatured = () => import("./components/featured/Featured");
-const loadDiscount = () => import("./components/discount/Discount");
-const loadNewBooks = () => import("./components/newbooks/NewBooks");
-const loadTestimonial = () => import("./components/testimonial/Testimonial");
 const loadContacts = () => import("./components/contacts/Contacts");
 const loadCart = () => import("./components/cart/Cart");
 const loadCheckout = () => import("./components/checkout/Checkout");
@@ -45,23 +218,21 @@ const loadJoin = () => import("./components/join/Join");
 const loadNotFound = () => import("./components/notfound/NotFound");
 const loadLiteraAssistant = () => import("./components/litera/LiteraAssistant");
 
-const Featured = lazy(loadFeatured);
-const Discount = lazy(loadDiscount);
-const NewBooks = lazy(loadNewBooks);
-const Testimonial = lazy(loadTestimonial);
-const Contacts = lazy(loadContacts);
-const Cart = lazy(loadCart);
-const Checkout = lazy(loadCheckout);
-const SearchResults = lazy(loadSearchResults);
-const BookDetails = lazy(loadBookDetails);
-const Profile = lazy(loadProfile);
-const Orders = lazy(loadOrders);
-const Privileged = lazy(loadPrivileged);
-const Login = lazy(loadLogin);
-const SignUp = lazy(loadSignUp);
-const Join = lazy(loadJoin);
-const NotFound = lazy(loadNotFound);
-const LiteraAssistant = lazy(loadLiteraAssistant);
+const Catalog = lazyWithRetry(loadCatalog, "catalog");
+const Featured = lazyWithRetry(loadFeatured, "featured");
+const Contacts = lazyWithRetry(loadContacts, "contacts");
+const Cart = lazyWithRetry(loadCart, "cart");
+const Checkout = lazyWithRetry(loadCheckout, "checkout");
+const SearchResults = lazyWithRetry(loadSearchResults, "searchresults");
+const BookDetails = lazyWithRetry(loadBookDetails, "bookdetails");
+const Profile = lazyWithRetry(loadProfile, "profile");
+const Orders = lazyWithRetry(loadOrders, "orders");
+const Privileged = lazyWithRetry(loadPrivileged, "privileged");
+const Login = lazyWithRetry(loadLogin, "login");
+const SignUp = lazyWithRetry(loadSignUp, "signup");
+const Join = lazyWithRetry(loadJoin, "join");
+const NotFound = lazyWithRetry(loadNotFound, "notfound");
+const LiteraAssistant = lazyWithRetry(loadLiteraAssistant, "litera-assistant");
 
 const THEME_COOKIE_KEY = "litera_theme";
 
@@ -123,11 +294,10 @@ function App() {
   const location = useLocation();
   const shouldRestoreScroll = Boolean(
     location.state?.restoreCartScroll ||
-    location.state?.restoreDiscountScroll ||
+    location.state?.restoreCatalogScroll ||
     location.state?.restoreHomeScroll ||
     location.state?.restoreSearchScroll ||
     location.state?.restoreFeaturedScroll ||
-    location.state?.restoreNewScroll ||
     (location.pathname === "/search" && sessionStorage.getItem("kazbook-search-scroll") !== null),
   );
 
@@ -137,11 +307,8 @@ function App() {
     const runIdlePrefetch = () => {
       fetch("/api/warmup", { method: "POST" }).catch(() => {});
       getBookPicks().catch(() => {});
-      getDiscountSnapshot().catch(() => {});
-      getNewBooks().catch(() => {});
+      loadCatalog();
       loadFeatured();
-      loadDiscount();
-      loadNewBooks();
       loadBookDetails();
       loadSearchResults();
     };
@@ -156,6 +323,28 @@ function App() {
 
     return () => clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    const cleanPath = location.pathname.replace(/\/+$/, "") || "/";
+    const baseRoute = `/${cleanPath.split("/")[1] || ""}`;
+    const isBookRoute = /^\/book(?:\/[^/]+)?$/i.test(cleanPath);
+    const seo =
+      ROUTE_SEO[cleanPath] ||
+      ROUTE_SEO[baseRoute] ||
+      (isBookRoute ? ROUTE_SEO["/"] : ROUTE_SEO["/404"]);
+    const isNoindex = Boolean(seo.noindex) || NOINDEX_PATH_RE.test(cleanPath);
+    if (!isBookRoute && seo.title) {
+      document.title = seo.title;
+    }
+    const desc = seo.description || DEFAULT_SEO_DESC;
+    if (!isBookRoute) {
+      upsertHeadMeta("name", "description", desc);
+      upsertHeadMeta("property", "og:title", seo.title || "Litera");
+      upsertHeadMeta("property", "og:description", desc);
+    }
+    upsertHeadMeta("name", "robots", isNoindex ? "noindex, nofollow" : "index, follow");
+    upsertCanonicalLink(`${SITE_ORIGIN}${cleanPath === "/" ? "/" : cleanPath}`);
+  }, [location.pathname]);
 
   useEffect(() => {
     if (shouldRestoreScroll) return;
@@ -183,106 +372,104 @@ function App() {
         onSearch={() => setShowSearch(true)}
       />
       <Search show={showSearch} onClose={() => setShowSearch(false)} />
-      <Suspense
-        fallback={
-          <div className="app-route-loader" role="status" aria-live="polite">
-            <div className="app-route-loader__spinner" />
-          </div>
-        }
-      >
-        <Routes>
-          <Route path="/" element={<Home />} />
-          <Route
-            path="/login"
-            element={
-              <GuestOnly>
-                <Login onSignUp={signUp} onClose={closeAuth} />
-              </GuestOnly>
-            }
-          />
-          <Route
-            path="/sign-up"
-            element={
-              <GuestOnly>
-                <SignUp onLogin={login} onClose={closeAuth} />
-              </GuestOnly>
-            }
-          />
-          <Route path="/join" element={<Join />} />
-          <Route
-            path="/profile"
-            element={
-              <PrivateRoute>
-                <Profile />
-              </PrivateRoute>
-            }
-          />
-          <Route
-            path="/orders"
-            element={
-              <PrivateRoute>
-                <Orders defaultTab="current" key="orders-current" />
-              </PrivateRoute>
-            }
-          />
-          <Route
-            path="/orders/:tab"
-            element={
-              <PrivateRoute>
-                <Orders />
-              </PrivateRoute>
-            }
-          />
-          <Route
-            path="/privileged"
-            element={
-              <PrivateRoute privilegedOnly>
-                <Privileged />
-              </PrivateRoute>
-            }
-          />
-          <Route
-            path="/admin"
-            element={
-              <PrivateRoute privilegedOnly>
-                <Privileged />
-              </PrivateRoute>
-            }
-          />
-          <Route
-            path="/cart"
-            element={
-              <PrivateRoute>
-                <Cart onSearch={() => setShowSearch(true)} />
-              </PrivateRoute>
-            }
-          />
-          <Route
-            path="/checkout"
-            element={
-              <PrivateRoute>
-                <Checkout />
-              </PrivateRoute>
-            }
-          />
-          <Route path="/search" element={<SearchResults />} />
-          <Route path="/search/:query" element={<SearchResults />} />
-          <Route path="/book" element={<BookDetails />} />
-          <Route path="/book/:bookId" element={<BookDetails />} />
-          <Route path="/featured" element={<Featured />} />
-          <Route path="/discount" element={<Discount />} />
-          <Route path="/new" element={<NewBooks />} />
-          <Route path="/testimonial" element={<Testimonial />} />
-          <Route path="/contacts" element={<Contacts />} />
-          <Route path="/404" element={<NotFound />} />
-          <Route path="*" element={<NotFound />} />
-        </Routes>
-      </Suspense>
+      <RouteErrorBoundary resetKey={`${location.pathname}${location.search}`}>
+        <Suspense
+          fallback={
+            <div className="app-route-loader" role="status" aria-live="polite">
+              <div className="app-route-loader__spinner" />
+            </div>
+          }
+        >
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route
+              path="/login"
+              element={
+                <GuestOnly>
+                  <Login onSignUp={signUp} onClose={closeAuth} />
+                </GuestOnly>
+              }
+            />
+            <Route
+              path="/sign-up"
+              element={
+                <GuestOnly>
+                  <SignUp onLogin={login} onClose={closeAuth} />
+                </GuestOnly>
+              }
+            />
+            <Route path="/join" element={<Join />} />
+            <Route
+              path="/profile"
+              element={
+                <PrivateRoute>
+                  <Profile />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/orders"
+              element={
+                <PrivateRoute>
+                  <Orders defaultTab="current" key="orders-current" />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/orders/:tab"
+              element={
+                <PrivateRoute>
+                  <Orders />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/privileged"
+              element={
+                <PrivateRoute privilegedOnly>
+                  <Privileged />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/admin"
+              element={
+                <PrivateRoute privilegedOnly>
+                  <Privileged />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/cart"
+              element={
+                <PrivateRoute>
+                  <Cart onSearch={() => setShowSearch(true)} />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/checkout"
+              element={
+                <PrivateRoute>
+                  <Checkout />
+                </PrivateRoute>
+              }
+            />
+            <Route path="/search" element={<SearchResults />} />
+            <Route path="/search/:query" element={<SearchResults />} />
+            <Route path="/book" element={<BookDetails />} />
+            <Route path="/book/:bookId" element={<BookDetails />} />
+            <Route path="/catalog" element={<Catalog />} />
+            <Route path="/featured" element={<Featured />} />
+            <Route path="/contacts" element={<Contacts />} />
+            <Route path="/404" element={<NotFound />} />
+            <Route path="*" element={<NotFound />} />
+          </Routes>
+        </Suspense>
+      </RouteErrorBoundary>
 
       <main className="main"></main>
-      <Suspense fallback={null}>
-        <LiteraAssistant />
-      </Suspense>
+      <DeferredAssistant />
       <Footer />
       <a href="#" className="scrollup" id="scroll-up">
         <i className="ri-arrow-up-line" />

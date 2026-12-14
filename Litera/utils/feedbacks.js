@@ -1,26 +1,19 @@
-import { getCookieUser } from "./auth";
-import { moderateReview } from "./geminiModeration";
+import { getCookieUser } from "./auth.js";
+import { moderateReview } from "./geminiModeration.js";
+import { restUrl } from "./restBase.js";
 
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/feedbacks`;
-const KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-const headers = {
-  apikey: KEY,
-  Authorization: `Bearer ${KEY}`,
-  "Content-Type": "application/json",
-};
+const TABLE_URL = restUrl("feedbacks");
 
 export async function getFeedbacks() {
-  const url = `${TABLE_URL}?select=*&order=created_at.desc`;
-  const response = await fetch(url, { headers });
-  if (!response.ok) {
-    throw new Error("Could not load feedbacks");
+  const res = await fetch(
+    `${TABLE_URL}?select=id,created_at,user_id,user_first_name,user_last_name,feedback,stars,ststus,feedback_ru,feedback_en&order=created_at.desc`,
+    { credentials: "same-origin" },
+  );
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Could not load feedbacks");
   }
-  return (await response.json()) ?? [];
+  return Array.isArray(data) ? data : [];
 }
 
 export async function addFeedback({
@@ -41,7 +34,6 @@ export async function addFeedback({
     throw new Error("Please provide review text or a star rating");
   }
 
-  // Moderate & translate with Google AI
   let moderation = null;
   if (cleanFeedback) {
     try {
@@ -62,20 +54,20 @@ export async function addFeedback({
     feedback_en: moderation?.english_translation || cleanFeedback,
   };
 
-  const response = await fetch(TABLE_URL, {
+  const res = await fetch(TABLE_URL, {
     method: "POST",
+    credentials: "same-origin",
     headers: {
-      ...headers,
+      "Content-Type": "application/json",
       Prefer: "return=representation",
     },
     body: JSON.stringify(payload),
   });
-
-  const body = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw new Error(body?.message ?? body?.hint ?? "Could not submit review");
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Could not submit review");
   }
-  return body?.[0] ?? body;
+  return Array.isArray(data) ? (data[0] ?? null) : data;
 }
 
 export async function updateFeedback({
@@ -95,7 +87,6 @@ export async function updateFeedback({
     throw new Error("Please provide review text or a star rating");
   }
 
-  // Re-moderate & translate with Google AI on update
   let moderation = null;
   if (cleanFeedback) {
     try {
@@ -113,41 +104,41 @@ export async function updateFeedback({
     feedback_en: moderation?.english_translation || cleanFeedback,
   };
 
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${id}&user_id=eq.${userId}`,
-    {
-      method: "PATCH",
-      headers: {
-        ...headers,
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify(payload),
+  const params = new URLSearchParams({
+    id: `eq.${id}`,
+    user_id: `eq.${userId}`,
+  });
+  const res = await fetch(`${TABLE_URL}?${params}`, {
+    method: "PATCH",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
     },
-  );
-
-  const body = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw new Error(body?.message ?? body?.hint ?? "Could not update review");
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Could not update review");
   }
-  return body?.[0] ?? body;
+  return Array.isArray(data) ? (data[0] ?? null) : data;
 }
 
 export async function deleteFeedback({ id, userId = getCookieUser()?.id }) {
   if (!id || !userId) {
     throw new Error("Cannot delete review without id and user");
   }
-
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${id}&user_id=eq.${userId}`,
-    {
-      method: "DELETE",
-      headers,
-    },
-  );
-
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.message ?? body?.hint ?? "Could not delete review");
+  const params = new URLSearchParams({
+    id: `eq.${id}`,
+    user_id: `eq.${userId}`,
+  });
+  const res = await fetch(`${TABLE_URL}?${params}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Could not delete review");
   }
   return true;
 }

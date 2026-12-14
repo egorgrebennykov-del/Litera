@@ -9,7 +9,7 @@ import {
 import {
   getCookieUser,
   getProfile,
-  isLoggedIn as authIsLoggedIn,
+  hydrateSession,
   isPrivileged as checkIsPrivileged,
   login as authLogin,
   logout as authLogout,
@@ -20,34 +20,39 @@ import {
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(() => getCookieUser());
+  const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // Sync / refresh session from backend on mount
+  // Sync / refresh session from HttpOnly cookie backend on mount
   useEffect(() => {
     let isMounted = true;
 
-    if (authIsLoggedIn()) {
-      getProfile()
-        .then((profile) => {
-          if (!isMounted) return;
-          if (profile) {
-            setUser(profile);
-          } else {
-            setUser(null);
-          }
-        })
-        .catch(() => {
-          if (!isMounted) return;
-          setUser(getCookieUser());
-        })
-        .finally(() => {
-          if (isMounted) setLoading(false);
-        });
-    } else {
-      setUser(null);
-      setLoading(false);
-    }
+    hydrateSession()
+      .then((sessionUser) => {
+        if (!isMounted) return;
+        if (sessionUser?.id) {
+          setUser(sessionUser);
+          return getProfile()
+            .then((profile) => {
+              if (!isMounted) return;
+              if (profile) {
+                setUser(profile);
+              }
+            })
+            .catch(() => {
+              // Keep validated session user from /api/auth/me
+            });
+        }
+        setUser(null);
+        return null;
+      })
+      .catch(() => {
+        if (!isMounted) return;
+        setUser(null);
+      })
+      .finally(() => {
+        if (isMounted) setLoading(false);
+      });
 
     return () => {
       isMounted = false;
@@ -80,9 +85,9 @@ export function AuthProvider({ children }) {
     return cookieUser;
   }, []);
 
-  const logout = useCallback(() => {
-    authLogout();
+  const logout = useCallback(async () => {
     setUser(null);
+    await authLogout();
   }, []);
 
   const refreshUser = useCallback(async () => {

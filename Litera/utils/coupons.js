@@ -1,23 +1,15 @@
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/coupons`;
-const KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-const headers = {
-  apikey: KEY,
-  Authorization: `Bearer ${KEY}`,
-  "Content-Type": "application/json",
-};
+import { restUrl } from "./restBase.js";
+
+const TABLE_URL = restUrl("coupons");
 
 export async function getAllCoupons() {
   try {
-    const response = await fetch(`${TABLE_URL}?select=*&order=created_at.desc`, {
-      headers,
-    });
-    if (!response.ok) return [];
-    const data = await response.json();
+    const res = await fetch(
+      `${TABLE_URL}?select=id,created_at,starts_at,ends_at,code,name,action&order=created_at.desc`,
+      { credentials: "same-origin" },
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
     return Array.isArray(data) ? data : [];
   } catch (err) {
     console.warn("Error fetching coupons:", err);
@@ -29,13 +21,13 @@ export async function getCouponByCode(code) {
   if (!code || typeof code !== "string") return null;
   const cleanCode = code.trim().toUpperCase();
   try {
-    const response = await fetch(
-      `${TABLE_URL}?select=*&code=eq.${encodeURIComponent(cleanCode)}&limit=1`,
-      { headers },
+    const res = await fetch(
+      `${TABLE_URL}?select=id,created_at,starts_at,ends_at,code,name,action&code=eq.${encodeURIComponent(cleanCode)}&limit=1`,
+      { credentials: "same-origin" },
     );
-    if (!response.ok) return null;
-    const data = await response.json();
-    return Array.isArray(data) && data.length > 0 ? data[0] : null;
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data) ? (data[0] ?? null) : null;
   } catch (err) {
     console.warn("Error fetching coupon by code:", err);
     return null;
@@ -43,9 +35,13 @@ export async function getCouponByCode(code) {
 }
 
 export async function createCoupon({ code, name, starts_at, ends_at, action }) {
-  const response = await fetch(TABLE_URL, {
+  const res = await fetch(TABLE_URL, {
     method: "POST",
-    headers: { ...headers, Prefer: "return=representation" },
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+    },
     body: JSON.stringify({
       code: code.trim().toUpperCase(),
       name: name ? name.trim() : "",
@@ -54,19 +50,22 @@ export async function createCoupon({ code, name, starts_at, ends_at, action }) {
       action: action || { type: "percent", percent: 10 },
     }),
   });
-  if (!response.ok) {
-    const err = await response.json().catch(() => null);
-    throw new Error(err?.message || "Failed to create coupon");
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Failed to create coupon");
   }
-  return (await response.json())[0];
+  return Array.isArray(data) ? data[0] : data;
 }
 
 export async function deleteCoupon(couponId) {
-  const response = await fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(couponId)}`, {
-    method: "DELETE",
-    headers,
-  });
-  if (!response.ok) {
+  const res = await fetch(
+    `${TABLE_URL}?id=eq.${encodeURIComponent(couponId)}`,
+    {
+      method: "DELETE",
+      credentials: "same-origin",
+    },
+  );
+  if (!res.ok) {
     throw new Error("Failed to delete coupon");
   }
   return true;
@@ -74,7 +73,7 @@ export async function deleteCoupon(couponId) {
 
 /**
  * Validates whether a coupon can be applied to a given cart state.
- * Returns { valid: boolean, error?: string, deduction: number, isFreeShipping: boolean, discountText?: string }
+ * Pure helper shared cleanly between frontend preview and server-side POST /api/orders.
  */
 export function validateCouponForCart({
   coupon,
@@ -116,7 +115,6 @@ export function validateCouponForCart({
 
   const act = coupon.action || {};
 
-  // Check target audience
   const target = act.target || {};
   if (
     target.applyToAll === false &&
@@ -135,7 +133,6 @@ export function validateCouponForCart({
     }
   }
 
-  // Check usage limit (single / limited / unlimited)
   const usageType =
     act.usageType || (act.maxUses === 1 ? "single" : "unlimited");
   const usedCount = Number(act.usedCount) || 0;
@@ -183,7 +180,6 @@ export function validateCouponForCart({
     ? itemsSubtotal + shippingCost
     : itemsSubtotal;
 
-  // Check minimum purchase amount
   if (act.minAmount != null && act.minAmount !== "") {
     const min = Number(act.minAmount);
     if (!isNaN(min) && min > 0 && baseOrderAmount < min) {
@@ -198,7 +194,6 @@ export function validateCouponForCart({
     }
   }
 
-  // Calculate deduction from the total order amount
   let deduction = 0;
   let isFreeShipping = false;
   let discountDescription = "";
@@ -244,18 +239,16 @@ export function validateCouponForCart({
   };
 }
 
-/**
- * Increment coupon usage count and record user ID in Supabase.
- */
 export async function redeemCoupon(couponId, userId = null) {
   if (!couponId) return null;
   try {
-    const res = await fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(couponId)}`, {
-      headers,
-    });
+    const res = await fetch(
+      `${TABLE_URL}?select=id,action&id=eq.${encodeURIComponent(couponId)}&limit=1`,
+      { credentials: "same-origin" },
+    );
     if (!res.ok) return null;
-    const list = await res.json();
-    const coupon = list?.[0];
+    const rows = await res.json();
+    const coupon = Array.isArray(rows) ? rows[0] : null;
     if (!coupon) return null;
 
     const action = coupon.action || {};
@@ -277,17 +270,19 @@ export async function redeemCoupon(couponId, userId = null) {
       `${TABLE_URL}?id=eq.${encodeURIComponent(couponId)}`,
       {
         method: "PATCH",
-        headers: { ...headers, Prefer: "return=representation" },
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          Prefer: "return=representation",
+        },
         body: JSON.stringify({ action: updatedAction }),
       },
     );
-
     if (!patchRes.ok) return null;
-    const updated = await patchRes.json();
-    return updated?.[0] || null;
+    const patched = await patchRes.json();
+    return Array.isArray(patched) ? (patched[0] ?? null) : patched;
   } catch (err) {
     console.warn("Error redeeming coupon:", err);
     return null;
   }
 }
-

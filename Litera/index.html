@@ -3,7 +3,74 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Litera</title>
+    <title>Litera — Книги на русском языке в Европе</title>
+    <meta
+      name="description"
+      content="Онлайн-магазин книг на русском языке Litera: художественная литература, детские книги, бизнес и классика с доставкой по Европе."
+    />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://litera.egor-grebennykov.workers.dev/" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs" />
+    <link rel="alternate" type="text/plain" href="/llms-full.txt" title="LLMs Full Catalog" />
+    <link rel="alternate" type="application/json" href="/catalog.json" title="Catalog JSON" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Litera" />
+    <meta property="og:locale" content="ru_RU" />
+    <meta property="og:title" content="Litera — Книги на русском языке в Европе" />
+    <meta
+      property="og:description"
+      content="Онлайн-магазин книг на русском языке Litera: художественная литература, детские книги, бизнес и классика с доставкой по Европе."
+    />
+    <meta property="og:url" content="https://litera.egor-grebennykov.workers.dev/" />
+    <meta
+      property="og:image"
+      content="https://litera.egor-grebennykov.workers.dev/assets/img/icon-512.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Litera — Книги на русском языке в Европе" />
+    <meta
+      name="twitter:description"
+      content="Онлайн-магазин книг на русском языке Litera: подборки, новинки, скидки и быстрый поиск по каталогу."
+    />
+    <meta
+      name="twitter:image"
+      content="https://litera.egor-grebennykov.workers.dev/assets/img/icon-512.png"
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "BookStore",
+        "name": "Litera",
+        "url": "https://litera.egor-grebennykov.workers.dev/",
+        "logo": "https://litera.egor-grebennykov.workers.dev/assets/img/icon-512.png",
+        "description": "Онлайн-магазин книг на русском языке Litera с доставкой по Европе.",
+        "priceRange": "EUR"
+      }
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Как заказать книги в магазине Litera?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Выберите книги в каталоге, добавьте их в корзину и оформите заказ на странице /checkout."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Сколько стоит доставка заказов?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Стандартная доставка составляет 5 EUR при указании города и улицы, либо бесплатно при применении купона на бесплатную доставку."
+            }
+          }
+        ]
+      }
+    </script>
     <meta name="application-name" content="Litera" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -115,6 +182,14 @@
           left: 100%;
         }
       }
+      .litera-ssr-fallback {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+      }
     </style>
     <link rel="preload" as="image" href="/assets/img/home/home-1.webp" type="image/webp" />
     <link rel="preload" as="image" href="/assets/img/home/home-2.webp" type="image/webp" />
@@ -122,7 +197,6 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin />
-    <link rel="preconnect" href="https://qgxiisgzwcsevzyaoxvl.supabase.co" crossorigin />
     <link rel="stylesheet" href="/assets/css/styles.css" />
     <link
       href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,500&display=swap"
@@ -161,6 +235,21 @@
         <p class="litera-boot-loader__title">Litera</p>
         <div class="litera-boot-loader__bar"></div>
       </div>
+      <main class="litera-ssr-fallback">
+        <h1>Litera — Книги на русском языке в Европе</h1>
+        <p>
+          Онлайн-магазин книг на русском языке: художественная литература, классика,
+          детские книги, бизнес и саморазвитие в евро с доставкой.
+        </p>
+        <nav aria-label="Каталог Litera">
+          <a href="/catalog">Каталог книг</a>
+          <a href="/featured">Подборки книг</a>
+          <a href="/search">Поиск по каталогу</a>
+          <a href="/contacts">Контакты</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/catalog.json">catalog.json</a>
+        </nav>
+      </main>
     </div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

@@ -2,19 +2,12 @@ import dotenv from "dotenv";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import * as XLSX from "xlsx";
+import { nhostGraphQL } from "../utils/nhostClient.js";
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-
-const SUPABASE_URL = "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY = "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-const headers = {
-  apikey: SUPABASE_KEY,
-  Authorization: `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json",
-  Prefer: "return=representation",
-};
+dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.env") });
 
 async function syncBubbleAnnotations() {
   const xlsxPath = "c:/Users/testuser/Desktop/KazBook/bubble.xlsx";
@@ -58,10 +51,18 @@ async function syncBubbleAnnotations() {
   }
   console.log(`Indexed ${rowMap.size} books from bubble.xlsx`);
 
-  // Fetch Bubble books from Supabase
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/books?publisher=eq.Bubble&select=id,name,info&limit=350`, { headers });
-  const books = await res.json();
-  console.log(`Found ${books.length} Bubble books in Supabase`);
+  // Fetch Bubble books from Nhost
+  const data = await nhostGraphQL(`
+    query FetchBubbleBooks {
+      books(where: { publisher: { _eq: "Bubble" } }, limit: 350) {
+        id
+        name
+        info
+      }
+    }
+  `);
+  const books = data?.books || [];
+  console.log(`Found ${books.length} Bubble books in Nhost`);
 
   let updated = 0;
   for (const b of books) {
@@ -77,12 +78,21 @@ async function syncBubbleAnnotations() {
         age: match.age || null,
       };
 
-      const patchRes = await fetch(`${SUPABASE_URL}/rest/v1/books?id=eq.${b.id}`, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({ info: newInfo }),
-      });
-      if (patchRes.ok) updated++;
+      try {
+        await nhostGraphQL(
+          `
+            mutation UpdateBubbleBook($id: bigint!, $info: json!) {
+              update_books_by_pk(pk_columns: { id: $id }, _set: { info: $info }) {
+                id
+              }
+            }
+          `,
+          { id: b.id, info: newInfo },
+        );
+        updated++;
+      } catch (err) {
+        console.warn(`Failed to update book ${b.id}:`, err.message);
+      }
     }
   }
   console.log(`Successfully updated ${updated} Bubble books with full annotations and details!`);

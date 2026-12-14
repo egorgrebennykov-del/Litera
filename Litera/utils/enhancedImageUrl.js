@@ -1,26 +1,34 @@
+const INVALID_IMAGE_URL_PATTERNS = [
+  ".html",
+  ".htm",
+  ".php",
+  "route=product",
+  "product_id=",
+  "go.ast.ru/",
+  "/site/books/",
+  "popuri.by/catalog/",
+  "papury.by/catalog/",
+  "mann-ivanov-ferber.ru/books/",
+  "mann-ivanov-ferber.ru/catalog/",
+];
+
 export function hasValidImageUrl(sourceUrl) {
   if (!sourceUrl || typeof sourceUrl !== "string") return false;
   const str = sourceUrl.trim();
-  if (str.startsWith("/") || str.startsWith("data:image/")) {
+  if (str.startsWith("data:image/")) {
     return true;
+  }
+  if (/\s/.test(str)) return false;
+  if (str.startsWith("/")) {
+    return str.length > 1;
   }
   if (!str.startsWith("http://") && !str.startsWith("https://")) return false;
   if (str.length < 10) return false;
   const lower = str.toLowerCase();
-  if (
-    lower.includes(".html") ||
-    lower.includes(".htm") ||
-    lower.includes(".php") ||
-    lower.includes("route=product") ||
-    lower.includes("product_id=") ||
-    lower.includes("go.ast.ru/")
-  ) {
-    return false;
-  }
-  return true;
+  return !INVALID_IMAGE_URL_PATTERNS.some((pattern) => lower.includes(pattern));
 }
 
-export default function enhancedImageUrl(sourceUrl) {
+export default function enhancedImageUrl(sourceUrl, options = {}) {
   if (!sourceUrl || typeof sourceUrl !== "string") return "";
 
   // Data URIs (dynamic SVG covers)
@@ -28,23 +36,17 @@ export default function enhancedImageUrl(sourceUrl) {
     return sourceUrl;
   }
 
-  // Local assets or already enhanced
-  if (sourceUrl.startsWith("/assets/") || sourceUrl.startsWith("/api/enhance-image")) {
-    return sourceUrl;
-  }
+  const resolved = sourceUrl.trim();
+  if (/\s/.test(resolved)) return "";
 
-  let resolved = sourceUrl.trim();
+  // Local assets or already enhanced
+  if (resolved.startsWith("/assets/") || resolved.startsWith("/api/enhance-image")) {
+    return resolved;
+  }
 
   // Reject HTML web pages or PHP product links
   const lower = resolved.toLowerCase();
-  if (
-    lower.includes(".html") ||
-    lower.includes(".htm") ||
-    lower.includes(".php") ||
-    lower.includes("route=product") ||
-    lower.includes("product_id=") ||
-    lower.includes("go.ast.ru/")
-  ) {
+  if (INVALID_IMAGE_URL_PATTERNS.some((pattern) => lower.includes(pattern))) {
     return "";
   }
 
@@ -56,7 +58,10 @@ export default function enhancedImageUrl(sourceUrl) {
 
   // Yandex Disk public view links -> proxy via backend for real preview bytes
   if (resolved.includes("disk.yandex.") || resolved.includes("disk.360.yandex.")) {
-    return `/api/enhance-image?url=${encodeURIComponent(resolved)}`;
+    const title = String(options?.title || "").trim().slice(0, 120);
+    return `/api/enhance-image?url=${encodeURIComponent(resolved)}${
+      title ? `&title=${encodeURIComponent(title)}` : ""
+    }`;
   }
 
   return resolved;

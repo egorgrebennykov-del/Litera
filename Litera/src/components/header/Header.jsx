@@ -63,7 +63,7 @@ export default function Header({ theme, isLight, onSearch }) {
     const checkUnread = async () => {
       try {
         const guestEmail = localStorage.getItem("litera_guest_inquiry_email");
-        const activeUserId = loggedIn ? (user?.id || getCookieUser()?.id) : null;
+        const activeUserId = loggedIn ? (user?.id || null) : null;
         if (!activeUserId && !guestEmail) return;
         const inq = await fetchUserInquiry({
           userId: activeUserId,
@@ -94,7 +94,7 @@ export default function Header({ theme, isLight, onSearch }) {
     if (!isPrivilegedUser && !isAdminOrDev) return;
     const checkAdminUnread = async () => {
       try {
-        const currentUserId = user?.id || getCookieUser()?.id;
+        const currentUserId = user?.id || null;
         const cnt = await fetchAdminUnreadCount(currentUserId);
         setAdminUnreadCount(cnt);
       } catch {
@@ -157,27 +157,15 @@ export default function Header({ theme, isLight, onSearch }) {
               </NavLink>
             </li>
             <li className="nav__item">
+              <NavLink to="/catalog" className={navClass}>
+                <i className="ri-layout-grid-line" />
+                <span>{t("nav.catalog")}</span>
+              </NavLink>
+            </li>
+            <li className="nav__item">
               <NavLink to="/featured" className={navClass}>
                 <i className="ri-book-3-line" />
                 <span>{t("nav.bookPicks")}</span>
-              </NavLink>
-            </li>
-            <li className="nav__item">
-              <NavLink to="/discount" className={navClass}>
-                <i className="ri-price-tag-3-line" />
-                <span>{t("nav.discount")}</span>
-              </NavLink>
-            </li>
-            <li className="nav__item">
-              <NavLink to="/new" className={navClass}>
-                <i className="ri-bookmark-line" />
-                <span>{t("nav.newBooks")}</span>
-              </NavLink>
-            </li>
-            <li className="nav__item">
-              <NavLink to="/testimonial" className={navClass}>
-                <i className="ri-message-3-line" />
-                <span>{t("nav.testimonial")}</span>
               </NavLink>
             </li>
             <li className="nav__item">

@@ -3,6 +3,9 @@ if (typeof process !== "undefined" && process?.env) {
 }
 import getExchangeRate, { DEFAULT_RATE } from "../utils/getExchangeRate.js";
 import searchBooks from "../utils/searchBooks.js";
+import { buildSearchBookPatterns, nhostGraphQL } from "../utils/nhostClient.js";
+import { isExternalAiDisabled, redactPiiForExternalAi } from "./piiRedaction.js";
+import { pruneExpiredMessages } from "../utils/messageRetention.js";
 
 export const STOP_WORDS = new Set([
   "посоветуй", "посоветуйте", "порекомендуй", "порекомендуйте", "подскажи", "подскажите",
@@ -20,24 +23,12 @@ export function extractCleanSearchTerms(query) {
   return kept.join(" ");
 }
 
-const SUPABASE_URL =
-  globalThis.process?.env?.SUPABASE_URL ||
-  globalThis.process?.env?.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-
-const SUPABASE_KEY =
-  globalThis.process?.env?.SUPABASE_SECRET_KEY ||
-  globalThis.process?.env?.SUPABASE_SERVICE_ROLE_KEY ||
-  globalThis.process?.env?.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
 const DEFAULT_API_KEY = "";
 
 function getGeminiApiKey() {
   return (
     globalThis.process?.env?.GEMINI_API_KEY ||
     globalThis.process?.env?.VITE_GEMINI_API_KEY ||
-    (typeof import.meta !== "undefined" && import.meta.env?.VITE_GEMINI_API_KEY) ||
     DEFAULT_API_KEY
   );
 }
@@ -103,9 +94,9 @@ CRITICAL RULES ON RECOMMENDATIONS VS STORE/CART/SITE QUESTIONS:
    - If the user is logged in but cart is empty: state clearly that the cart is currently empty.
    - If the user is not logged in (guest): explain that they need to sign in or register to see their cart.
 3. Site Navigation & Actions:
-   - If the user asks to go to a page or open a section (e.g. "открой корзину", "перейди в профиль", "покажи скидки", "оформить заказ"):
+   - If the user asks to go to a page or open a section (e.g. "открой корзину", "перейди в профиль", "открой каталог", "оформить заказ"):
      Include the optional "action" field in your JSON response:
-     { "type": "navigate", "url": "/cart" } (or "/profile", "/discount", "/checkout", etc.).
+     { "type": "navigate", "url": "/cart" } (or "/catalog", "/profile", "/featured", "/checkout", etc.).
 4. When book recommendations ARE requested (needSearch = true):
    - Recommend books EXCLUSIVELY from the provided search results list.
    - Use their exact "id" in "bookIds".
@@ -277,7 +268,7 @@ export async function discoverBooksByMeaning(
   history = [],
   previouslyRecommended = [],
 ) {
-  const cleanQ = (userQuery || "").trim();
+  const cleanQ = redactPiiForExternalAi((userQuery || "").trim());
   if (!cleanQ) return [];
 
   const apiKey = getGeminiApiKey();
@@ -292,7 +283,10 @@ ${previouslyRecommended.map((b) => `- «${b.title}» by ${b.author || "Unknown"}
   if (history && history.length > 1) {
     const formattedHistory = history
       .slice(-4)
-      .map((m) => `${m.role === "assistant" ? "Litera" : "User"}: ${m.content}`)
+      .map(
+        (m) =>
+          `${m.role === "assistant" ? "Litera" : "User"}: ${redactPiiForExternalAi(String(m.content || ""))}`,
+      )
       .join("\n");
     contextSection += `
 RECENT CONVERSATION HISTORY:
@@ -396,36 +390,51 @@ export async function searchSuppliersByTitleOnly(title) {
   }
 
   try {
-    const tokens = cleanTitle.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-    let queryUrl;
-
-    if (tokens.length > 0) {
-      const cleanPhrase = tokens.join(" ");
-      const conditions = [];
-      const fields = ["name", "publisher", "info->>author", "info->>series", "info->>genre"];
-
-      if (cleanPhrase.length >= 2) {
-        for (const f of fields) conditions.push(`${f}.ilike.*${cleanPhrase}*`);
-      }
-      for (const t of tokens) {
-        if (t.length >= 3) {
-          conditions.push(`name.ilike.*${t}*`);
-          conditions.push(`info->>author.ilike.*${t}*`);
-        }
-      }
-      queryUrl = `${SUPABASE_URL}/rest/v1/books?select=id,name,price,publisher,image,info&or=${encodeURIComponent(`(${conditions.join(",")})`)}&limit=15`;
+    const { mainPatterns, extraPatterns } = buildSearchBookPatterns(cleanTitle);
+    let rows = [];
+    if (mainPatterns.length > 0 || extraPatterns.length > 0) {
+      const data = await nhostGraphQL(
+        `
+          query AssistantTitleSearch($pats: String!, $extra: String!) {
+            search_books(
+              args: {
+                p_patterns_json: $pats
+                p_extra_patterns_json: $extra
+                p_require_image: false
+                p_limit: 15
+              }
+            ) {
+              id
+              name
+              price
+              publisher
+              image
+              info
+            }
+          }
+        `,
+        {
+          pats: JSON.stringify(mainPatterns),
+          extra: JSON.stringify(extraPatterns),
+        },
+      );
+      rows = data?.search_books || [];
     } else {
-      queryUrl = `${SUPABASE_URL}/rest/v1/books?select=id,name,price,publisher,image,info&limit=15`;
+      const data = await nhostGraphQL(`
+        query AssistantDefaultBooks {
+          books(limit: 15) {
+            id
+            name
+            price
+            publisher
+            image
+            info
+          }
+        }
+      `);
+      rows = data?.books || [];
     }
 
-    const res = await fetch(queryUrl, {
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-      },
-    });
-
-    const rows = res.ok ? await res.json() : [];
     const deduped = (rows || []).map((b) => {
       const eurPrice = Number(b.price) > 0 ? Number(b.price) : 5.99;
       return {
@@ -455,7 +464,7 @@ export async function searchSuppliersByTitleOnly(title) {
 }
 
 /**
- * Search the store's Supabase catalogue directly using clean query and stems.
+ * Search the store's Nhost catalogue directly using clean query and stems.
  */
 export async function searchCatalogDirect(query, options = {}) {
   const allowForeign = Boolean(options.allowForeign);
@@ -1429,7 +1438,7 @@ export async function discoverAndMatchBooks(userQuery, exchangeRate, history = [
     }));
   }
 
-  // 1. Direct search in store catalogue (Supabase) using clean search terms & stems
+  // 1. Direct search in store catalogue (Nhost) using clean search terms & stems
   const directCatalogBooks = await searchCatalogDirect(userQuery, {
     allowForeign: isForeignLanguageRequested,
   });
@@ -1742,11 +1751,12 @@ async function analyzeSearchIntent(messages) {
 
   // Fallback: use Gemini to classify intent
   const apiKey = getGeminiApiKey();
+  const safeLatestMessage = redactPiiForExternalAi(latestMessage);
   const historySnippet = (messages || [])
     .slice(-6)
     .map(
       (m) =>
-        `${m.role === "assistant" ? "Litera" : "User"}: ${m.content || ""} ${
+        `${m.role === "assistant" ? "Litera" : "User"}: ${redactPiiForExternalAi(String(m.content || ""))} ${
           m.books?.length
             ? `[Recommended ${m.books.length} items: ${m.books.map((b) => b.title).slice(0, 3).join(", ")}...]`
             : ""
@@ -1760,7 +1770,7 @@ Determine if the customer's message explicitly requests finding, recommending, o
 Conversation history:
 ${historySnippet}
 
-Customer message: "${latestMessage}"
+Customer message: "${safeLatestMessage}"
 
 CRITICAL RULES:
 - CONTINUATION / MORE OPTIONS RULE: If previous messages in the conversation were discussing, searching, or recommending books/items, and the customer's latest message is a follow-up asking for more, other, or additional options (e.g. "а еще", "еще", "что еще есть", "покажи еще", "другие варианты", "а подешевле", "а другие"):
@@ -1800,6 +1810,9 @@ Return JSON: { "needSearch": boolean }
  * Call Gemini API with automatic model fallback
  */
 export async function callGeminiJson({ apiKey, systemInstruction, prompt, responseSchema }) {
+  if (isExternalAiDisabled() || !apiKey) {
+    throw new Error("External AI is disabled or not configured");
+  }
   const requestBody = {
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     generationConfig: {
@@ -1860,8 +1873,14 @@ export async function callGeminiJson({ apiKey, systemInstruction, prompt, respon
  */
 export async function processLiteraChat({ messages, language = "ru", context, onStatus } = {}) {
   const apiKey = getGeminiApiKey();
-  const history = Array.isArray(messages) ? messages.slice(-10) : [];
+  const prunedHistory = pruneExpiredMessages(Array.isArray(messages) ? messages : []).messages;
+  const history = prunedHistory.slice(-10);
   const latestMessage = history[history.length - 1]?.content || "";
+  const redactedLatestMessage = redactPiiForExternalAi(latestMessage);
+  const redactedHistory = history.slice(0, -1).map((m) => ({
+    ...m,
+    content: redactPiiForExternalAi(String(m?.content || "")),
+  }));
 
   // 1. Analyze user intent
   const { needSearch } = await analyzeSearchIntent(history);
@@ -1880,14 +1899,14 @@ export async function processLiteraChat({ messages, language = "ru", context, on
     catalogueResults = await discoverAndMatchBooks(latestMessage, rate, history).catch(() => []);
   }
 
-  // 2. Format live user, cart, and page context
+  // 2. Format live user, cart, and page context (never send raw email to external AI)
   const cartInfo = context?.cart;
   const userInfo = context?.user;
   const pageInfo = context?.page;
 
   let siteContextText = `
 CURRENT USER & SITE CONTEXT:
-- User is logged in: ${userInfo?.isLoggedIn ? `Yes (Name: ${userInfo.name || "Customer"}, Email: ${userInfo.email || "Unknown"})` : "No (Guest visitor)"}
+- User is logged in: ${userInfo?.isLoggedIn ? `Yes (Name: ${redactPiiForExternalAi(String(userInfo.name || "Customer"))})` : "No (Guest visitor)"}
 - Current page / route: ${pageInfo?.pathname || "/"}
 - User's Shopping Cart:
 `;
@@ -1906,26 +1925,25 @@ ${cartInfo.items.map((it, idx) => `  ${idx + 1}. «${it.title}» — ${it.quanti
   siteContextText += `
 AVAILABLE SITE SECTIONS & ROUTES:
 - Главная (/) — Bestsellers, catalog overview
+- Каталог книг (/catalog) — Full book catalog with filters by title, price, publisher, year, and genre
 - Корзина (/cart) — Shopping cart to view items, change quantities, and checkout
 - Оформление заказа (/checkout) — Complete the order and enter delivery details
 - Мои заказы (/orders) — View past and current orders
 - Профиль (/profile) — Customer account profile
-- Скидки (/discount) — Discounted books and offers
-- Новинки (/new) — Newly released books
 - Подборка книг (/featured) — Curated book selections
-- Отзывы (/testimonial) — Customer reviews
+- Контакты (/contacts) — Support and contact channels
 - Вход (/login) / Регистрация (/sign-up) — Account authentication
 `;
 
-  // 3. Build prompt for Litera
+  // 3. Build prompt for Litera (PII-redacted)
   let promptText = `
-User latest message: "${latestMessage}"
+User latest message: "${redactedLatestMessage}"
 User interface language: "${language}"
 
 ${siteContextText}
 
 Conversation history:
-${JSON.stringify(history.slice(0, -1))}
+${JSON.stringify(redactedHistory)}
 `;
 
   if (needSearch) {
@@ -2258,15 +2276,16 @@ export async function filterInquiryMessageWithAI({ text, language = "ru" }) {
 
   // Tier 2: Gemini AI Semantic Classifier & Router
   const apiKey = getGeminiApiKey();
-  if (!apiKey) {
+  if (isExternalAiDisabled() || !apiKey) {
     return { allowed: true, redirectToLitera: false };
   }
 
+  const safeCleanForAi = redactPiiForExternalAi(clean);
   const prompt = `You are a strict, professional AI content filter and gatekeeper for a bookstore ("Litera") customer support system.
 A customer is attempting to send a message to the REAL HUMAN STORE ADMINISTRATOR.
 
 MESSAGE TO EVALUATE:
-"""${clean}"""
+"""${safeCleanForAi}"""
 
 ROUTING & EVALUATION POLICIES:
 
@@ -2354,12 +2373,15 @@ export async function translateLiteraDialog({ messages, targetLanguage = "ru" } 
   const items = (Array.isArray(messages) ? messages : [])
     .filter((m) => m && m.id && typeof m.content === "string" && m.content.trim())
     .slice(-60)
-    .map((m) => ({ id: String(m.id), content: String(m.content).slice(0, 4000) }));
+    .map((m) => ({
+      id: String(m.id),
+      content: redactPiiForExternalAi(String(m.content).slice(0, 4000)),
+    }));
 
   if (items.length === 0) return { translations: [] };
 
   const apiKey = getGeminiApiKey();
-  if (!apiKey) return { translations: [] };
+  if (isExternalAiDisabled() || !apiKey) return { translations: [] };
 
   const langName = targetLanguage === "en" ? "English" : "Russian";
 

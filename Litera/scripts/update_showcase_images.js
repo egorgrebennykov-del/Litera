@@ -3,35 +3,72 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { generateBookCoverSvg } from "../utils/generateBookCoverSvg.js";
+import { nhostGraphQL } from "../utils/nhostClient.js";
+import {
+  CURATED_HOMEPAGE_BOOK_IDS,
+  selectCuratedHomepageBooks,
+} from "../utils/getHomepageBooks.js";
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.env") });
 
-const SUPABASE_URL = "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY = "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-const headers = {
-  apikey: SUPABASE_KEY,
-  Authorization: `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json",
-  Prefer: "return=representation",
-};
+async function upsertShowcase(table, booksValue) {
+  const lookup = await nhostGraphQL(`
+    query Lookup${table} {
+      ${table}(limit: 1) {
+        id
+      }
+    }
+  `);
+  const existingId = lookup?.[table]?.[0]?.id;
+  if (existingId) {
+    await nhostGraphQL(
+      `
+        mutation Update${table}($id: uuid!, $books: json!) {
+          update_${table}_by_pk(pk_columns: { id: $id }, _set: { books: $books }) {
+            id
+          }
+        }
+      `,
+      { id: existingId, books: booksValue },
+    );
+  } else {
+    await nhostGraphQL(
+      `
+        mutation Insert${table}($books: json!) {
+          insert_${table}_one(object: { books: $books }) {
+            id
+          }
+        }
+      `,
+      { books: booksValue },
+    );
+  }
+}
 
 async function run() {
-  console.log("Fetching books from Supabase...");
-  // Prefer books with real images first (AST, Bubble, etc.)
-  const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/books?select=id,name,price,publisher,image,info&limit=2000`,
-    { headers }
-  );
-  const allBooks = await res.json();
+  console.log("Fetching books from Nhost...");
+  const data = await nhostGraphQL(`
+    query FetchBooksForShowcase {
+      books(limit: 2000) {
+        id
+        name
+        price
+        publisher
+        image
+        info
+      }
+    }
+  `);
+  const allBooks = data?.books || [];
   console.log(`Fetched ${allBooks.length} books.`);
 
   // Separate books with image and books without
   const withRealImage = allBooks.filter(
-    (b) => b.image && (b.image.startsWith("http://") || b.image.startsWith("https://"))
+    (b) => b.image && (b.image.startsWith("http://") || b.image.startsWith("https://")),
   );
   const withoutImage = allBooks.filter(
-    (b) => !b.image || (!b.image.startsWith("http://") && !b.image.startsWith("https://"))
+    (b) => !b.image || (!b.image.startsWith("http://") && !b.image.startsWith("https://")),
   );
 
   console.log(`Books with real image: ${withRealImage.length}, without: ${withoutImage.length}`);
@@ -40,9 +77,10 @@ async function run() {
     const author = b.info?.author || "";
     const publisher = b.publisher || "";
     const series = b.info?.series || "";
-    const img = (b.image && (b.image.startsWith("http://") || b.image.startsWith("https://")))
-      ? b.image
-      : generateBookCoverSvg({ title: b.name, author, publisher, series, id: b.id });
+    const img =
+      b.image && (b.image.startsWith("http://") || b.image.startsWith("https://"))
+        ? b.image
+        : generateBookCoverSvg({ title: b.name, author, publisher, series, id: b.id });
 
     return {
       id: b.id,
@@ -58,25 +96,25 @@ async function run() {
     };
   }
 
-  // 1. books_on_home_page (5 standout books, all with real images if possible!)
-  const homeCandidates = [...withRealImage.slice(0, 5), ...withoutImage.slice(0, 5)].slice(0, 5);
-  const homeBooks = homeCandidates.map(formatBook);
-  const homeRowRes = await fetch(`${SUPABASE_URL}/rest/v1/books_on_home_page?limit=1`, { headers });
-  const homeRows = await homeRowRes.json();
-  if (homeRows?.[0]?.id) {
-    await fetch(`${SUPABASE_URL}/rest/v1/books_on_home_page?id=eq.${homeRows[0].id}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({ books: homeBooks }),
-    });
-  } else {
-    await fetch(`${SUPABASE_URL}/rest/v1/books_on_home_page`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ books: homeBooks }),
-    });
-  }
-  console.log(`Updated books_on_home_page (${homeBooks.length} books, all with images).`);
+  // 1. books_on_home_page (curated 5 books from Альпина, АСТ, Эксмо, МИФ, Попурри)
+  const curatedHomeRes = await nhostGraphQL(
+    `
+      query FetchCuratedHome($ids: [bigint!]!) {
+        books(where: { id: { _in: $ids } }) {
+          id
+          name
+          price
+          publisher
+          image
+          info
+        }
+      }
+    `,
+    { ids: CURATED_HOMEPAGE_BOOK_IDS },
+  );
+  const homeBooks = selectCuratedHomepageBooks(curatedHomeRes?.books || []);
+  await upsertShowcase("books_on_home_page", homeBooks);
+  console.log(`Updated books_on_home_page (${homeBooks.length} curated books).`);
 
   // 2. new_books (36 books)
   const newCandidates = [...withRealImage.slice(5, 25), ...withoutImage.slice(0, 20)].slice(0, 36);
@@ -84,22 +122,10 @@ async function run() {
     ...formatBook(b),
     regularPrice: null,
   }));
-  const newRowRes = await fetch(`${SUPABASE_URL}/rest/v1/new_books?limit=1`, { headers });
-  const newRows = await newRowRes.json();
-  const newPayload = { books: { updatedAt: new Date().toISOString(), products: newBooks } };
-  if (newRows?.[0]?.id) {
-    await fetch(`${SUPABASE_URL}/rest/v1/new_books?id=eq.${newRows[0].id}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify(newPayload),
-    });
-  } else {
-    await fetch(`${SUPABASE_URL}/rest/v1/new_books`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(newPayload),
-    });
-  }
+  await upsertShowcase("new_books", {
+    updatedAt: new Date().toISOString(),
+    products: newBooks,
+  });
   console.log(`Updated new_books (${newBooks.length} books).`);
 
   // 3. discounts (36 books with discountPercent)
@@ -113,43 +139,16 @@ async function run() {
       discountPercent: 20,
     };
   });
-  const discountRowRes = await fetch(`${SUPABASE_URL}/rest/v1/discounts?limit=1`, { headers });
-  const discountRows = await discountRowRes.json();
-  const discountPayload = { books: { updatedAt: new Date().toISOString(), products: discountBooks } };
-  if (discountRows?.[0]?.id) {
-    await fetch(`${SUPABASE_URL}/rest/v1/discounts?id=eq.${discountRows[0].id}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify(discountPayload),
-    });
-  } else {
-    await fetch(`${SUPABASE_URL}/rest/v1/discounts`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(discountPayload),
-    });
-  }
+  await upsertShowcase("discounts", {
+    updatedAt: new Date().toISOString(),
+    products: discountBooks,
+  });
   console.log(`Updated discounts (${discountBooks.length} books).`);
 
   // 4. book_picks (36 books)
   const pickCandidates = [...withRealImage.slice(45, 65), ...withoutImage.slice(40, 60)].slice(0, 36);
   const pickBooks = pickCandidates.map(formatBook);
-  const pickRowRes = await fetch(`${SUPABASE_URL}/rest/v1/book_picks?limit=1`, { headers });
-  const pickRows = await pickRowRes.json();
-  const pickPayload = { books: pickBooks };
-  if (pickRows?.[0]?.id) {
-    await fetch(`${SUPABASE_URL}/rest/v1/book_picks?id=eq.${pickRows[0].id}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify(pickPayload),
-    });
-  } else {
-    await fetch(`${SUPABASE_URL}/rest/v1/book_picks`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(pickPayload),
-    });
-  }
+  await upsertShowcase("book_picks", pickBooks);
   console.log(`Updated book_picks (${pickBooks.length} books).`);
 }
 

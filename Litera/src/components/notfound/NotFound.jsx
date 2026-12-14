@@ -95,16 +95,16 @@ export default function NotFound() {
             {t("notFound.quickNavTitle")}
           </span>
           <div className="not-found__nav-grid">
-            <Link to="/discount" className="not-found__nav-card">
-              <div className="not-found__nav-icon not-found__nav-icon--discount">
-                <i className="ri-price-tag-3-line" />
+            <Link to="/catalog" className="not-found__nav-card">
+              <div className="not-found__nav-icon not-found__nav-icon--catalog">
+                <i className="ri-layout-grid-line" />
               </div>
               <div className="not-found__nav-info">
-                <strong>{t("notFound.catalog")}</strong>
+                <strong>{t("catalog.title")}</strong>
                 <span>
                   {language === "ru"
-                    ? "Выгодные скидки на лучшие книги"
-                    : "Great deals on top books"}
+                    ? "Все книги с фильтрами по цене и жанру"
+                    : "All books with price and genre filters"}
                 </span>
               </div>
               <i className="ri-arrow-right-s-line not-found__nav-arrow" />
@@ -125,16 +125,16 @@ export default function NotFound() {
               <i className="ri-arrow-right-s-line not-found__nav-arrow" />
             </Link>
 
-            <Link to="/new" className="not-found__nav-card">
-              <div className="not-found__nav-icon not-found__nav-icon--new">
-                <i className="ri-sparkles-line" />
+            <Link to="/contacts" className="not-found__nav-card">
+              <div className="not-found__nav-icon not-found__nav-icon--contacts">
+                <i className="ri-contacts-book-2-line" />
               </div>
               <div className="not-found__nav-info">
-                <strong>{t("notFound.new")}</strong>
+                <strong>{t("nav.contacts")}</strong>
                 <span>
                   {language === "ru"
-                    ? "Свежие книжные поступления"
-                    : "Fresh arrivals and novelties"}
+                    ? "Свяжитесь со службой поддержки"
+                    : "Contact our support team"}
                 </span>
               </div>
               <i className="ri-arrow-right-s-line not-found__nav-arrow" />

@@ -3,9 +3,7 @@ import { Navigate } from "react-router";
 import { useAuth } from "../../context/AuthContext";
 import {
   getAllUsers,
-  getCookieUser,
   getProfile,
-  isLoggedIn,
   isPrivileged,
   resolveUserRoles,
   formatRoleName,
@@ -70,7 +68,7 @@ export default function Privileged() {
   const confirm = useConfirm();
   const customAlert = useAlert();
   const { user: authUser, isLoggedIn: loggedIn, isPrivileged: isPrivContext } = useAuth();
-  const cookieUser = authUser || getCookieUser();
+  const cookieUser = authUser;
 
   const [checkingAuth, setCheckingAuth] = useState(
     !loggedIn ? false : !isPrivContext && !isPrivileged(cookieUser),
@@ -298,10 +296,10 @@ export default function Privileged() {
         toAdminName: targetAdminName,
         toAdminEmail: targetAdmin.email || "",
         reason: transferReason,
-        fromAdminUser: cookieUser || getCookieUser(),
+        fromAdminUser: cookieUser,
       });
 
-      const currentAdminId = (cookieUser || getCookieUser())?.id;
+      const currentAdminId = cookieUser?.id;
       const transferredAway =
         updated?.interlocutors_info?.adminId &&
         currentAdminId &&
@@ -419,7 +417,7 @@ export default function Privileged() {
 
     const fetchStatuses = async () => {
       try {
-        const res = await fetch("/api/actions-status");
+        const res = await fetch("/api/actions-status", { credentials: "same-origin" });
         if (res.ok) {
           const data = await res.json();
           if (!cancelled && data.actions) {
@@ -442,7 +440,7 @@ export default function Privileged() {
   const handleRefresh = async () => {
     setLoadingData(true);
     try {
-      const currentAdminId = (cookieUser || getCookieUser())?.id;
+      const currentAdminId = cookieUser?.id;
       const [usersList, ordersList, couponsList, inqList, annList] =
         await Promise.all([
           getAllUsers(),
@@ -457,7 +455,7 @@ export default function Privileged() {
       if (Array.isArray(inqList)) setInquiries(inqList);
       if (Array.isArray(annList)) setAnnouncements(annList);
       if (activeSection === "git-actions") {
-        const res = await fetch("/api/actions-status");
+        const res = await fetch("/api/actions-status", { credentials: "same-origin" });
         if (res.ok) {
           const data = await res.json();
           if (data.actions) setActionStatuses(data.actions);
@@ -476,7 +474,7 @@ export default function Privileged() {
 
     const loadInquiries = async () => {
       try {
-        const currentAdminId = (cookieUser || getCookieUser())?.id;
+        const currentAdminId = cookieUser?.id;
         const list = await fetchAllInquiries(currentAdminId);
         if (!cancelled && Array.isArray(list)) {
           setInquiries(list);
@@ -521,6 +519,7 @@ export default function Privileged() {
     try {
       const res = await fetch("/api/run-action", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ actionId }),
       });
@@ -686,7 +685,7 @@ export default function Privileged() {
 
     setSendingInquiryReply(true);
     try {
-      const activeAdminUser = cookieUser || getCookieUser();
+      const activeAdminUser = cookieUser;
       const updated = await sendInquiryMessage({
         inquiryId: targetId,
         text,

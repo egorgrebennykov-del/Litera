@@ -178,7 +178,7 @@ export const generationConfig = {
  *   reason: string
  * }>}
  */
-export async function moderateReview(feedbackText) {
+export async function moderateReview(feedbackText, env = null) {
   const clean = (feedbackText ?? "").trim();
   if (!clean) {
     return {
@@ -193,10 +193,77 @@ export async function moderateReview(feedbackText) {
   // Fast deterministic check for profanity
   const hasLocalProfanity = containsProfanity(clean);
 
-  const apiKey =
-    (typeof import.meta !== "undefined" && import.meta.env?.VITE_GEMINI_API_KEY) ||
-    (typeof globalThis !== "undefined" && globalThis.process?.env?.GEMINI_API_KEY) ||
-    DEFAULT_API_KEY;
+  // In browser contexts, delegate moderation strictly to the same-origin backend API
+  if (typeof window !== "undefined") {
+    try {
+      const response = await fetch("/api/moderate-feedback", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: clean }),
+      });
+      if (response.ok) {
+        const result = await response.json().catch(() => null);
+        if (result && typeof result.decision === "string") {
+          return result;
+        }
+      }
+    } catch {
+      // Fall back to deterministic check if endpoint is unreachable
+    }
+
+    if (hasLocalProfanity) {
+      return {
+        detected_language: "Unknown",
+        russian_translation: clean,
+        english_translation: clean,
+        decision: "rejected",
+        reason: "Отзыв содержит нецензурную лексику / брань (Profanity detected).",
+      };
+    }
+
+    return {
+      detected_language: "Unknown",
+      russian_translation: clean,
+      english_translation: clean,
+      decision: "approved",
+      reason: "Automated deterministic check",
+    };
+  }
+
+  const aiDisabled =
+    String(
+      env?.DISABLE_EXTERNAL_AI ??
+        globalThis.process?.env?.DISABLE_EXTERNAL_AI ??
+        "",
+    ).toLowerCase() === "true";
+
+  const apiKey = String(
+    env?.GEMINI_API_KEY ||
+      globalThis.process?.env?.GEMINI_API_KEY ||
+      DEFAULT_API_KEY ||
+      "",
+  ).trim();
+
+  if (hasLocalProfanity) {
+    return {
+      detected_language: "Unknown",
+      russian_translation: clean,
+      english_translation: clean,
+      decision: "rejected",
+      reason: "Отзыв содержит нецензурную лексику / брань (Profanity detected).",
+    };
+  }
+
+  if (aiDisabled || !apiKey) {
+    return {
+      detected_language: "Unknown",
+      russian_translation: clean,
+      english_translation: clean,
+      decision: "approved",
+      reason: "Fallback approval (AI moderation disabled or unconfigured)",
+    };
+  }
 
   const requestBody = {
     systemInstruction: {

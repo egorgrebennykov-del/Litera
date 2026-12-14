@@ -1,54 +1,43 @@
 import { getCookieUser } from "./auth.js";
+import { restUrl } from "./restBase.js";
 
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/orders_in_progress`;
-const KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
+const TABLE_URL = restUrl("orders_in_progress");
 
 export async function createOrderInProgress({
-  userId,
-  orderNumber,
   items,
   address,
-  itemsSubtotal,
-  shippingCost,
-  finalTotal,
-  coupon,
+  coupon = null,
+  idempotencyKey = null,
+  language = "ru",
 }) {
-  try {
-    const response = await fetch(TABLE_URL, {
-      method: "POST",
-      headers: {
-        apikey: KEY,
-        Authorization: `Bearer ${KEY}`,
-        "Content-Type": "application/json",
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify({
-        user_id: userId,
-        content: {
-          orderNumber,
-          items,
-          address,
-          itemsSubtotal,
-          shippingCost,
-          finalTotal,
-          coupon: coupon || null,
-          createdAt: new Date().toISOString(),
-        },
-        status: "in_progress",
-      }),
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => null);
-      console.warn("Could not record order in orders_in_progress:", err);
-    }
-  } catch (err) {
-    console.warn("Error creating order:", err);
+  const response = await fetch("/api/orders", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      items: Array.isArray(items)
+        ? items.map((i) => ({
+            id: i.id || null,
+            book_id: i.book_id || null,
+            link: i.link || i.url || "",
+            title: i.title || i.name || "",
+            image: i.image || null,
+            quantity: Number(i.quantity) || 1,
+          }))
+        : [],
+      address,
+      couponCode: coupon?.code || null,
+      idempotencyKey: idempotencyKey || null,
+      language,
+    }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || !payload?.order) {
+    throw new Error(payload?.error || "Failed to submit order");
   }
+  return payload.order;
 }
 
 export async function getUserOrders(userId) {
@@ -60,14 +49,11 @@ export async function getUserOrders(userId) {
       user_id: `eq.${id}`,
       order: "created_at.desc",
     });
-    const response = await fetch(`${TABLE_URL}?${params}`, {
-      headers: {
-        apikey: KEY,
-        Authorization: `Bearer ${KEY}`,
-      },
+    const res = await fetch(`${TABLE_URL}?${params}`, {
+      credentials: "same-origin",
     });
-    if (!response.ok) return [];
-    const data = await response.json();
+    if (!res.ok) return [];
+    const data = await res.json();
     return Array.isArray(data) ? data : [];
   } catch (err) {
     console.warn("Error fetching user orders:", err);
@@ -77,12 +63,18 @@ export async function getUserOrders(userId) {
 
 export async function getCurrentOrders(userId) {
   const all = await getUserOrders(userId);
-  return all.filter((o) => (o.status || "in_progress").toLowerCase() !== "completed");
+  return all.filter((o) => {
+    const s = (o.status || "in_progress").toLowerCase();
+    return s !== "completed" && s !== "delivered";
+  });
 }
 
 export async function getCompletedOrders(userId) {
   const all = await getUserOrders(userId);
-  return all.filter((o) => (o.status || "").toLowerCase() === "completed");
+  return all.filter((o) => {
+    const s = (o.status || "").toLowerCase();
+    return s === "completed" || s === "delivered";
+  });
 }
 
 export async function getAllOrdersAdmin() {
@@ -91,14 +83,11 @@ export async function getAllOrdersAdmin() {
       select: "id,created_at,user_id,content,status,link",
       order: "created_at.desc",
     });
-    const response = await fetch(`${TABLE_URL}?${params}`, {
-      headers: {
-        apikey: KEY,
-        Authorization: `Bearer ${KEY}`,
-      },
+    const res = await fetch(`${TABLE_URL}?${params}`, {
+      credentials: "same-origin",
     });
-    if (!response.ok) return [];
-    const data = await response.json();
+    if (!res.ok) return [];
+    const data = await res.json();
     return Array.isArray(data) ? data : [];
   } catch (err) {
     console.warn("Error fetching all orders:", err);
@@ -107,22 +96,17 @@ export async function getAllOrdersAdmin() {
 }
 
 export async function updateOrderStatus(orderId, newStatus) {
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(orderId)}`,
-    {
-      method: "PATCH",
-      headers: {
-        apikey: KEY,
-        Authorization: `Bearer ${KEY}`,
-        "Content-Type": "application/json",
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify({ status: newStatus }),
+  const res = await fetch("/api/admin/orders/status", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
     },
-  );
-  if (!response.ok) {
-    const err = await response.json().catch(() => null);
-    throw new Error(err?.message || "Could not update order status");
+    body: JSON.stringify({ orderId, status: newStatus }),
+  });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || !payload?.order) {
+    throw new Error(payload?.error || "Could not update order status");
   }
-  return (await response.json())[0];
+  return payload.order;
 }

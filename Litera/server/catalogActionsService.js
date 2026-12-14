@@ -1,63 +1,103 @@
-const DEFAULT_SUPABASE_URL = "https://qgxiisgzwcsevzyaoxvl.supabase.co";
+import { nhostGraphQL } from "../utils/nhostClient.js";
+import {
+  ALLOWED_HOMEPAGE_PUBLISHERS,
+  CURATED_HOMEPAGE_BOOK_IDS,
+  DEFAULT_HOMEPAGE_BOOKS,
+  formatDbBookForHomepage,
+  isSuitableHomepageBook,
+} from "../utils/getHomepageBooks.js";
 
-function getConfig() {
-  const env = globalThis.process?.env || {};
-  return {
-    supabaseUrl:
-      env.SUPABASE_URL || env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL,
-    supabaseKey:
-      env.SUPABASE_SECRET_KEY ||
-      env.SUPABASE_SERVICE_ROLE_KEY ||
-      env.VITE_SUPABASE_ANON_KEY ||
-      "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-  };
-}
-
-function supabaseHeaders(key) {
-  return {
-    apikey: key,
-    Authorization: `Bearer ${key}`,
-    "Content-Type": "application/json",
-    Prefer: "return=representation",
-  };
-}
-
-async function upsertSingleRow(table, payload, filterQuery = "select=id&limit=1") {
-  const { supabaseUrl, supabaseKey } = getConfig();
-  const headers = supabaseHeaders(supabaseKey);
-  const lookupRes = await fetch(`${supabaseUrl}/rest/v1/${table}?${filterQuery}`, {
-    headers,
-  });
-  const rows = lookupRes.ok ? await lookupRes.json().catch(() => []) : [];
-  const existingId = rows?.[0]?.id;
-
-  const targetUrl = existingId
-    ? `${supabaseUrl}/rest/v1/${table}?id=eq.${encodeURIComponent(existingId)}`
-    : `${supabaseUrl}/rest/v1/${table}`;
-  const method = existingId ? "PATCH" : "POST";
-
-  const saveRes = await fetch(targetUrl, {
-    method,
-    headers,
-    body: JSON.stringify(payload),
-  });
-  if (!saveRes.ok) {
-    const errText = await saveRes.text().catch(() => "");
-    throw new Error(`Supabase ${table} error (${saveRes.status}): ${errText}`);
-  }
-  return saveRes.json().catch(() => []);
-}
-
-async function fetchBooksFromDb(limit = 40, order = "id.desc") {
-  const { supabaseUrl, supabaseKey } = getConfig();
-  const res = await fetch(
-    `${supabaseUrl}/rest/v1/books?select=id,name,price,publisher,image,info&order=${order}&limit=${limit}`,
-    { headers: supabaseHeaders(supabaseKey) }
+async function fetchBooksFromDb(limit = 40, orderDirection = "desc") {
+  const dir = orderDirection === "asc" ? "asc" : "desc";
+  const data = await nhostGraphQL(
+    `
+      query CatalogFetchBooks($limit: Int!) {
+        books(order_by: { id: ${dir} }, limit: $limit) {
+          id
+          name
+          price
+          publisher
+          image
+          info
+        }
+      }
+    `,
+    { limit },
   );
-  if (!res.ok) {
-    throw new Error(`Failed to fetch books: ${res.status}`);
+  return data?.books || [];
+}
+
+async function upsertExchangeRate(payload) {
+  const lookup = await nhostGraphQL(`
+    query LookupExchangeRate {
+      exchange_rate(
+        where: { base_currency: { _eq: "EUR" }, quote_currency: { _eq: "RUB" } }
+        limit: 1
+      ) {
+        id
+      }
+    }
+  `);
+  const existingId = lookup?.exchange_rate?.[0]?.id;
+  if (existingId) {
+    const res = await nhostGraphQL(
+      `
+        mutation UpdateExchangeRate($id: uuid!, $_set: exchange_rate_set_input!) {
+          update_exchange_rate_by_pk(pk_columns: { id: $id }, _set: $_set) {
+            id
+          }
+        }
+      `,
+      { id: existingId, _set: payload },
+    );
+    return res?.update_exchange_rate_by_pk;
   }
-  return await res.json();
+  const res = await nhostGraphQL(
+    `
+      mutation InsertExchangeRate($object: exchange_rate_insert_input!) {
+        insert_exchange_rate_one(object: $object) {
+          id
+        }
+      }
+    `,
+    { object: payload },
+  );
+  return res?.insert_exchange_rate_one;
+}
+
+async function upsertJsonShowcaseRow(table, payload) {
+  const lookup = await nhostGraphQL(`
+    query Lookup${table} {
+      ${table}(limit: 1) {
+        id
+      }
+    }
+  `);
+  const existingId = lookup?.[table]?.[0]?.id;
+  if (existingId) {
+    const res = await nhostGraphQL(
+      `
+        mutation Update${table}($id: uuid!, $_set: ${table}_set_input!) {
+          update_${table}_by_pk(pk_columns: { id: $id }, _set: $_set) {
+            id
+          }
+        }
+      `,
+      { id: existingId, _set: payload },
+    );
+    return res?.[`update_${table}_by_pk`];
+  }
+  const res = await nhostGraphQL(
+    `
+      mutation Insert${table}($object: ${table}_insert_input!) {
+        insert_${table}_one(object: $object) {
+          id
+        }
+      }
+    `,
+    { object: payload },
+  );
+  return res?.[`insert_${table}_one`];
 }
 
 export async function runUpdateExchangeRate() {
@@ -80,25 +120,21 @@ export async function runUpdateExchangeRate() {
     // fallback to 84.0
   }
 
-  await upsertSingleRow(
-    "exchange_rate",
-    {
-      base_currency: "EUR",
-      quote_currency: "RUB",
-      rate,
-      rate_date: rateDate,
-      updated_at: new Date().toISOString(),
-    },
-    "select=id&base_currency=eq.EUR&quote_currency=eq.RUB&limit=1"
-  );
+  await upsertExchangeRate({
+    base_currency: "EUR",
+    quote_currency: "RUB",
+    rate,
+    rate_date: rateDate,
+    updated_at: new Date().toISOString(),
+  });
 
   return `Updated EUR/RUB exchange rate: ${rate} (${rateDate})`;
 }
 
 export async function runUpdateDiscounts() {
-  const books = await fetchBooksFromDb(36, "id.desc");
+  const books = await fetchBooksFromDb(36, "desc");
   if (!books || books.length === 0) {
-    throw new Error("No books in Supabase to create discounts from");
+    throw new Error("No books in Nhost to create discounts from");
   }
 
   const discountedBooks = books.map((b) => {
@@ -119,20 +155,20 @@ export async function runUpdateDiscounts() {
     };
   });
 
-  await upsertSingleRow("discounts", {
+  await upsertJsonShowcaseRow("discounts", {
     books: {
       updatedAt: new Date().toISOString(),
       products: discountedBooks,
     },
   });
 
-  return `Saved ${discountedBooks.length} discounted books to Supabase`;
+  return `Saved ${discountedBooks.length} discounted books to Nhost`;
 }
 
 export async function runUpdateNewBooks() {
-  const books = await fetchBooksFromDb(36, "id.desc");
+  const books = await fetchBooksFromDb(36, "desc");
   if (!books || books.length === 0) {
-    throw new Error("No books in Supabase to create new books from");
+    throw new Error("No books in Nhost to create new books from");
   }
 
   const newBooks = books.map((b) => ({
@@ -148,20 +184,20 @@ export async function runUpdateNewBooks() {
     store: "transbaltik.ru",
   }));
 
-  await upsertSingleRow("new_books", {
+  await upsertJsonShowcaseRow("new_books", {
     books: {
       updatedAt: new Date().toISOString(),
       products: newBooks,
     },
   });
 
-  return `Saved ${newBooks.length} new books to Supabase`;
+  return `Saved ${newBooks.length} new books to Nhost`;
 }
 
 export async function runUpdateBookPicks() {
-  const books = await fetchBooksFromDb(36, "id.asc");
+  const books = await fetchBooksFromDb(36, "asc");
   if (!books || books.length === 0) {
-    throw new Error("No books in Supabase to create book picks from");
+    throw new Error("No books in Nhost to create book picks from");
   }
 
   const picks = books.map((b) => ({
@@ -176,30 +212,82 @@ export async function runUpdateBookPicks() {
     store: "transbaltik.ru",
   }));
 
-  await upsertSingleRow("book_picks", { books: picks });
-  return `Saved ${picks.length} book picks to Supabase`;
+  await upsertJsonShowcaseRow("book_picks", { books: picks });
+  return `Saved ${picks.length} book picks to Nhost`;
 }
 
 export async function runUpdateHomepageBooks() {
-  const books = await fetchBooksFromDb(10, "id.desc");
-  if (!books || books.length === 0) {
-    throw new Error("No books in Supabase for homepage");
+  const curatedData = await nhostGraphQL(
+    `
+      query FetchCuratedHomepageBooks($ids: [bigint!]!) {
+        books(where: { id: { _in: $ids } }) {
+          id
+          name
+          price
+          publisher
+          image
+          info
+        }
+      }
+    `,
+    { ids: CURATED_HOMEPAGE_BOOK_IDS },
+  );
+
+  const curatedById = new Map(
+    (curatedData?.books || []).map((b) => [Number(b.id), b]),
+  );
+
+  const selected = [];
+  for (const pub of ALLOWED_HOMEPAGE_PUBLISHERS) {
+    const def = DEFAULT_HOMEPAGE_BOOKS.find((b) => b.publisher === pub.name);
+    const curatedRow = def ? curatedById.get(Number(def.id)) : null;
+    if (curatedRow && isSuitableHomepageBook(curatedRow)) {
+      selected.push(formatDbBookForHomepage(curatedRow, pub.name));
+      continue;
+    }
+
+    let picked = null;
+    try {
+      const pubData = await nhostGraphQL(
+        `
+          query FetchHomePublisher($pattern: String!) {
+            books(
+              where: { image: { _is_null: false }, publisher: { _ilike: $pattern } }
+              order_by: { price: desc }
+              limit: 40
+            ) {
+              id
+              name
+              price
+              publisher
+              image
+              info
+            }
+          }
+        `,
+        { pattern: pub.ilikePattern },
+      );
+      const candidates = (pubData?.books || []).filter((b) => isSuitableHomepageBook(b));
+      const localHighRes = candidates.find((b) =>
+        String(b.image || "").startsWith("/assets/img/home/"),
+      );
+      const chosen = localHighRes || candidates[0];
+      if (chosen) {
+        picked = formatDbBookForHomepage(chosen, pub.name);
+      }
+    } catch {
+      // fall back to curated default below
+    }
+
+    if (picked) {
+      selected.push(picked);
+    } else if (def) {
+      selected.push({ ...def });
+    }
   }
 
-  const selected = books.slice(0, 5).map((b) => ({
-    id: b.id,
-    title: b.name,
-    url: `/book/${b.id}`,
-    image: b.image || "",
-    price: Number(b.price) || 0,
-    currency: "EUR",
-    publisher: b.publisher || "",
-    author: b.info?.author || "",
-    store: "transbaltik.ru",
-  }));
-
-  await upsertSingleRow("books_on_home_page", { books: selected });
-  return `Saved ${selected.length} homepage books to Supabase`;
+  await upsertJsonShowcaseRow("books_on_home_page", { books: selected });
+  return `Saved ${selected.length} homepage books to Nhost`;
 }
 
 export async function executeCatalogActionById(actionId) {

@@ -4,19 +4,15 @@ import { clearCart, getCart } from "../../../utils/cart";
 import {
   deleteUserAddress,
   deleteUserPhone,
-  getCookieUser,
   getProfile,
   getUserAddresses,
   getUserPhones,
-  isLoggedIn,
-  isPrivileged,
   saveUserAddress,
   saveUserPhone,
 } from "../../../utils/auth";
 import { createOrderInProgress } from "../../../utils/orders";
 import {
   getCouponByCode,
-  redeemCoupon,
   validateCouponForCart,
 } from "../../../utils/coupons";
 import BookImage from "../common/BookImage";
@@ -45,10 +41,6 @@ function calculateShipping(address) {
   return 5.0;
 }
 
-function generateOrderNumber() {
-  return `LB-${Math.floor(100000 + Math.random() * 900000)}`;
-}
-
 function formatPrice(price, currency, language) {
   const locale = language === "ru" ? "ru-RU" : "en-US";
   return new Intl.NumberFormat(locale, {
@@ -60,7 +52,7 @@ function formatPrice(price, currency, language) {
 
 export default function Checkout() {
   const { language, t } = useLanguage();
-  const { user, isLoggedIn: loggedIn } = useAuth();
+  const { user, isLoggedIn: loggedIn, isPrivileged: isPriv } = useAuth();
   const confirm = useConfirm();
   const navigate = useNavigate();
 
@@ -231,7 +223,7 @@ export default function Checkout() {
     };
   }, [loggedIn, user?.id]);
 
-  // Load user saved addresses from Supabase user.adresses JSON column
+  // Load user saved addresses from Nhost user.adresses JSON column
   useEffect(() => {
     if (!loggedIn || !user?.id) return;
     let cancelled = false;
@@ -253,26 +245,6 @@ export default function Checkout() {
       cancelled = true;
     };
   }, [loggedIn, user?.id]);
-
-  if (!loggedIn) {
-    return (
-      <section className="checkout section container">
-        <div className="checkout__guest">
-          <i className="ri-shopping-bag-3-line checkout__guest-icon" />
-          <h1 className="checkout__title">{t("checkout.title")}</h1>
-          <p>{t("cart.guestDesc")}</p>
-          <div className="checkout__actions">
-            <Link className="button" to="/login?redirect=%2Fcheckout">
-              {t("auth.loginBtn")}
-            </Link>
-            <Link className="checkout__signup" to="/sign-up?redirect=%2Fcheckout">
-              {t("auth.signUpBtn")}
-            </Link>
-          </div>
-        </div>
-      </section>
-    );
-  }
 
   // Calculate items subtotal
   const itemsSubtotal = items.reduce((acc, book) => {
@@ -327,6 +299,26 @@ export default function Checkout() {
     0,
     itemsSubtotal + effectiveShipping - (isFreeShipping ? 0 : couponDeduction),
   );
+
+  if (!loggedIn) {
+    return (
+      <section className="checkout section container">
+        <div className="checkout__guest">
+          <i className="ri-shopping-bag-3-line checkout__guest-icon" />
+          <h1 className="checkout__title">{t("checkout.title")}</h1>
+          <p>{t("cart.guestDesc")}</p>
+          <div className="checkout__actions">
+            <Link className="button" to="/login?redirect=%2Fcheckout">
+              {t("auth.loginBtn")}
+            </Link>
+            <Link className="checkout__signup" to="/sign-up?redirect=%2Fcheckout">
+              {t("auth.signUpBtn")}
+            </Link>
+          </div>
+        </div>
+      </section>
+    );
+  }
 
   const handleApplyCoupon = async (e) => {
     if (e) e.preventDefault();
@@ -454,62 +446,38 @@ export default function Checkout() {
         }
       }
 
-      // Generate order ID
-      const orderNumber = generateOrderNumber();
-
       const finalOrderAddress = {
         ...finalShippingAddress,
         phone: fullPhone,
       };
 
-      // Record order in Supabase orders_in_progress
-      await createOrderInProgress({
-        userId: user.id,
-        orderNumber,
+      const idempotencyKey =
+        typeof globalThis.crypto?.randomUUID === "function"
+          ? globalThis.crypto.randomUUID()
+          : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+      // Authoritative order creation, pricing, and coupon redemption on server
+      const createdOrder = await createOrderInProgress({
         items,
         address: finalOrderAddress,
-        itemsSubtotal,
-        shippingCost: effectiveShipping,
-        finalTotal,
-        coupon: appliedCoupon
-          ? {
-              id: appliedCoupon.id,
-              code: appliedCoupon.code,
-              name: appliedCoupon.name || "",
-              deduction: isFreeShipping ? baseShippingCost : couponDeduction,
-              type: appliedCoupon.action?.type,
-            }
-          : null,
+        coupon: appliedCoupon ? { code: appliedCoupon.code } : null,
+        idempotencyKey,
+        language,
       });
-
-      // Increment coupon usage count if coupon applied
-      if (appliedCoupon?.id) {
-        try {
-          await redeemCoupon(appliedCoupon.id, user.id);
-        } catch (couponErr) {
-          console.warn("Could not redeem coupon:", couponErr);
-        }
-      }
 
       // Clear the cart
       await clearCart(user.id);
 
-      // Record successful order
+      // Record successful order from authoritative server response
       setOrderComplete({
-        orderNumber,
-        items: [...items],
-        address: finalOrderAddress,
-        itemsSubtotal,
-        shippingCost: effectiveShipping,
-        finalTotal,
-        coupon: appliedCoupon
-          ? {
-              code: appliedCoupon.code,
-              deduction: isFreeShipping ? baseShippingCost : couponDeduction,
-              isFreeShipping,
-            }
-          : null,
-        date: new Date(),
+        orderNumber: createdOrder.orderNumber,
+        items: Array.isArray(createdOrder.items) ? createdOrder.items : [...items],
+        address: createdOrder.address || finalOrderAddress,
+        itemsSubtotal: Number(createdOrder.itemsSubtotal ?? itemsSubtotal),
+        shippingCost: Number(createdOrder.shippingCost ?? effectiveShipping),
+        finalTotal: Number(createdOrder.finalTotal ?? finalTotal),
+        coupon: createdOrder.coupon || null,
+        date: createdOrder.created_at ? new Date(createdOrder.created_at) : new Date(),
       });
       setItems([]);
     } catch (err) {
@@ -684,7 +652,7 @@ export default function Checkout() {
                         <strong className="checkout__item-title">
                           {decodeHtmlEntities(book.title)}
                         </strong>
-                        {isPrivileged(user) && book.shop && (
+                        {isPriv && book.shop && (
                           <span className="checkout__item-shop">{book.shop}</span>
                         )}
                         <div className="checkout__item-qty-row">

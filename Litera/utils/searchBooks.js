@@ -1,91 +1,54 @@
 import decodeHtmlEntities from "./decodeHtmlEntities.js";
+import {
+  buildSearchBookPatterns,
+  expandSearchTokenVariants,
+  filterMeaningfulTokens,
+  getRussianWordStem,
+  nhostGraphQL,
+  normalizeSearchText,
+  tokenizeSearchQuery,
+} from "./nhostClient.js";
 
-const env =
-  (typeof import.meta !== "undefined" && import.meta.env) ||
-  globalThis.process?.env ||
-  {};
+export const tokenize = tokenizeSearchQuery;
+export const getWordStem = getRussianWordStem;
 
-const SUPABASE_URL =
-  env.VITE_SUPABASE_URL ||
-  env.SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
+const SHORT_RU_SUFFIX_RE =
+  /^(?:а|я|у|ю|е|и|ы|о|ов|ев|ей|ам|ям|ом|ем|ах|ях|ой|ий|ый|ая|ое|ые|ие|ик|ок|енок|енк|ята|ят)?$/u;
 
-const SUPABASE_KEY =
-  env.VITE_SUPABASE_ANON_KEY ||
-  env.SUPABASE_SECRET_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/books`;
-
-const headers = {
-  apikey: SUPABASE_KEY,
-  Authorization: `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json",
-};
-
-export const tokenize = (s) =>
-  (s || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-
-export function getWordStem(word) {
-  if (!word || word.length < 4) return word;
-  const stem = word.replace(
-    /(?:ами|ями|ого|его|ому|ему|ыми|ими|ным|ним|ная|ное|ные|ных|ной|ней|ский|ская|ское|ские|ских|ской|ского|ов|ев|ей|ам|ям|ах|ях|ом|ем|ой|ей|ия|ию|ии|ие|а|я|ы|и|е|у|ю|о)$/iu,
-    ""
-  );
-  return stem.length >= 3 ? stem : word;
+function matchWordList(words, token) {
+  if (!words.length || !token) return null;
+  for (const w of words) {
+    if (w === token) return "exact";
+  }
+  if (/^\d+$/.test(token)) {
+    for (const w of words) {
+      if (w.startsWith(token)) return "prefix";
+    }
+    return null;
+  }
+  if (token.length <= 3) {
+    for (const w of words) {
+      if (w.startsWith(token) && SHORT_RU_SUFFIX_RE.test(w.slice(token.length))) {
+        return "inflection";
+      }
+    }
+    return null;
+  }
+  const variants = expandSearchTokenVariants(token);
+  for (const v of variants) {
+    if (v !== token && v.length < 4) continue;
+    for (const w of words) {
+      if (w.startsWith(v)) {
+        return v === token ? "prefix" : "stem";
+      }
+    }
+  }
+  return null;
 }
 
-export function buildOrQuery(query) {
-  const tokens = tokenize(query);
-  if (!tokens.length) return "";
-
-  const cleanPhrase = tokens.join(" ");
-  const conditions = [];
-
-  const textFields = [
-    "name",
-    "publisher",
-    "info->>author",
-    "info->>series",
-    "info->>genre",
-  ];
-
-  // 1. Safe phrase match (only letters and numbers with spaces)
-  if (cleanPhrase.length >= 2) {
-    for (const f of textFields) {
-      conditions.push(`${f}.ilike.*${cleanPhrase}*`);
-    }
-  }
-
-  // 2. Token joined wildcards for multi-word phrases
-  if (tokens.length > 1) {
-    const fwd = `*${tokens.join("*")}*`;
-    const rev = `*${[...tokens].reverse().join("*")}*`;
-    conditions.push(`name.ilike.${fwd}`, `name.ilike.${rev}`);
-    conditions.push(`info->>author.ilike.${fwd}`, `info->>author.ilike.${rev}`);
-    conditions.push(`info->>series.ilike.${fwd}`, `info->>series.ilike.${rev}`);
-  }
-
-  // 3. Stems and individual tokens across fields
-  const processedTokens = new Set();
-  for (const t of tokens) {
-    if (t.length >= 2) processedTokens.add(t);
-    const stem = getWordStem(t);
-    if (stem.length >= 3) processedTokens.add(stem);
-  }
-
-  for (const term of processedTokens) {
-    conditions.push(`name.ilike.*${term}*`);
-    conditions.push(`info->>author.ilike.*${term}*`);
-    conditions.push(`info->>series.ilike.*${term}*`);
-    if (term.length >= 3) {
-      conditions.push(`publisher.ilike.*${term}*`);
-      conditions.push(`info->>code.ilike.*${term}*`);
-      conditions.push(`info->>isbn.ilike.*${term}*`);
-    }
-  }
-
-  return `(${conditions.join(",")})`;
+function hasPhraseBoundary(words, phrase) {
+  if (!words.length || !phrase) return false;
+  return ` ${words.join(" ")} `.includes(` ${phrase} `);
 }
 
 export function isCoreWorkMatch(title, query) {
@@ -97,85 +60,115 @@ export function isCoreWorkMatch(title, query) {
   const titlePhrase = titleTokens.join(" ");
 
   if (titlePhrase === queryPhrase) return true;
-  if (titlePhrase.startsWith(queryPhrase + " ")) return true;
-  return titlePhrase.includes(queryPhrase);
+  return ` ${titlePhrase} `.includes(` ${queryPhrase} `);
 }
 
 export function calculateRelevance(item, query) {
-  const q = (query || "").toLowerCase().trim();
+  const q = normalizeSearchText(query);
   if (!q) return 50;
 
-  const title = (item.title || item.name || "").toLowerCase();
-  const author = (item.author || item.info?.author || "").toLowerCase();
-  const series = (item.series || item.info?.series || "").toLowerCase();
-  const publisher = (item.publisher || "").toLowerCase();
-  const code = (item.code || item.info?.code || "").toLowerCase();
-  const isbn = (item.isbn || item.info?.isbn || "").toLowerCase();
+  const rawQTokens = tokenize(q);
+  if (!rawQTokens.length) return 50;
 
-  // 1. Exact phrase matches
-  if (title === q) return 100;
-  const stem = getWordStem(q);
-  if (
-    author === q ||
-    author.startsWith(q + " ") ||
-    author.includes(" " + q) ||
-    (stem && stem.length >= 3 && author.includes(stem))
-  ) {
-    return 96;
-  }
-  if (title.startsWith(q)) return 92;
-  if (title.includes(q)) return 88;
-  if (series === q || series.includes(q)) return 82;
-  if (publisher === q || publisher.includes(q)) return 78;
-  if (code.includes(q) || isbn.includes(q)) return 85;
+  const uniqueTokens = [...new Set(filterMeaningfulTokens(rawQTokens))];
+  const phrase = rawQTokens.join(" ");
+  const isProsePhrase = phrase.length >= 2 && !/^[\d\s]+$/.test(phrase);
+  const compactQuery = q.replace(/[^a-z0-9]/g, "");
 
-  // 2. Tokenized match
-  const qTokens = tokenize(q);
-  if (!qTokens.length) return 50;
+  const titleRaw = item?.title || item?.name || "";
+  const authorRaw = item?.author || item?.info?.author || "";
+  const seriesRaw = item?.series || item?.info?.series || "";
+  const pubRaw = item?.publisher || "";
+  const genreRaw = item?.genre || item?.info?.genre || "";
+  const descRaw = item?.description || item?.info?.description || "";
+  const codeRaw = `${item?.code || item?.info?.code || ""} ${item?.isbn || item?.info?.isbn || ""}`;
 
-  const tTokens = new Set(tokenize(title));
-  const aTokens = new Set(tokenize(author));
-  const sTokens = new Set(tokenize(series));
+  const titleWords = tokenize(titleRaw);
+  const authorWords = tokenize(authorRaw);
+  const seriesWords = tokenize(seriesRaw);
+  const pubWords = tokenize(pubRaw);
+  const genreWords = tokenize(genreRaw);
+  const descWords = tokenize(descRaw);
+  const compactCode = normalizeSearchText(codeRaw).replace(/[^a-z0-9]/g, "");
 
-  let titleMatches = 0;
-  let anyMatches = 0;
+  const titlePhrase = titleWords.join(" ");
+  const codeHit =
+    compactQuery.length >= 4 &&
+    /\d{4,}/.test(compactQuery) &&
+    compactCode.includes(compactQuery);
 
-  for (const token of qTokens) {
-    const stem = getWordStem(token);
-    const inTitle =
-      tTokens.has(token) ||
-      [...tTokens].some((t) => t.includes(token) || (stem && t.includes(stem)));
-    const inAuthor =
-      aTokens.has(token) ||
-      [...aTokens].some((a) => a.includes(token) || (stem && a.includes(stem)));
-    const inSeries =
-      sTokens.has(token) ||
-      [...sTokens].some((s) => s.includes(token) || (stem && s.includes(stem)));
+  let score = codeHit ? 140 : 0;
 
-    if (inTitle) titleMatches++;
-    if (inTitle || inAuthor || inSeries) anyMatches++;
+  if (isProsePhrase) {
+    if (titlePhrase === phrase) score += 200;
+    else if (titlePhrase.startsWith(`${phrase} `)) score += 140;
+    else if (hasPhraseBoundary(titleWords, phrase)) score += 110;
+
+    if (hasPhraseBoundary(authorWords, phrase)) score += 105;
+    if (hasPhraseBoundary(seriesWords, phrase)) score += 85;
+    if (hasPhraseBoundary(pubWords, phrase)) score += 80;
+    if (hasPhraseBoundary(genreWords, phrase)) score += 70;
   }
 
-  // All tokens matched in title
-  if (titleMatches === qTokens.length) return 86;
-  // All tokens matched across title, author, or series
-  if (anyMatches === qTokens.length) return 80;
+  let matchedCount = 0;
 
-  const ratio = anyMatches / qTokens.length;
-  return Math.round(ratio * 65);
+  for (const token of uniqueTokens) {
+    const mTitle = matchWordList(titleWords, token);
+    const mAuthor = matchWordList(authorWords, token);
+    const mSeries = matchWordList(seriesWords, token);
+    const mPub = matchWordList(pubWords, token);
+    const mGenre = matchWordList(genreWords, token);
+    const mDesc = matchWordList(descWords, token);
+    const mCode =
+      /^\d+$/.test(token) && token.length >= 2 && compactCode.includes(token);
+
+    let tokScore = 0;
+    if (mTitle) tokScore += mTitle === "exact" ? 36 : 24;
+    if (mAuthor) tokScore += mAuthor === "exact" ? 34 : 22;
+    if (mSeries) tokScore += 16;
+    if (mPub) tokScore += 14;
+    if (mGenre) tokScore += 12;
+    if (mCode) tokScore += 20;
+
+    if (tokScore === 0 && mDesc) {
+      tokScore += 6;
+    }
+
+    if (tokScore > 0) {
+      matchedCount += 1;
+      score += tokScore;
+    }
+  }
+
+  const required =
+    uniqueTokens.length <= 2
+      ? uniqueTokens.length
+      : Math.ceil(uniqueTokens.length * 0.67);
+
+  if (!codeHit && (matchedCount === 0 || matchedCount < required)) {
+    return 0;
+  }
+
+  if (uniqueTokens.length >= 2 && matchedCount === uniqueTokens.length) {
+    score += 40;
+  }
+
+  return score;
 }
 
 function rankAndSort(books, query) {
-  return [...books].sort((a, b) => {
-    const relA = calculateRelevance(a, query);
-    const relB = calculateRelevance(b, query);
-    if (relA !== relB) return relB - relA;
-    // Prefer books with real covers
-    if (Boolean(a.image) !== Boolean(b.image)) {
-      return a.image ? -1 : 1;
+  const scored = books.map((book) => ({
+    book,
+    rel: calculateRelevance(book, query),
+  }));
+  scored.sort((a, b) => {
+    if (a.rel !== b.rel) return b.rel - a.rel;
+    if (Boolean(a.book.image) !== Boolean(b.book.image)) {
+      return a.book.image ? -1 : 1;
     }
-    return (a.price || 0) - (b.price || 0);
+    return (a.book.price || 0) - (b.book.price || 0);
   });
+  return scored.map((entry) => entry.book);
 }
 
 function hasValidImageUrl(url) {
@@ -228,25 +221,79 @@ export default async function searchBooks(searchBook, options = {}) {
   const onProgress = typeof options === "function" ? options : options.onProgress;
 
   try {
-    let url = `${TABLE_URL}?select=id,name,price,publisher,image,info&image=not.is.null&order=id.asc&limit=100`;
-
-    if (query) {
-      const orCondition = buildOrQuery(query);
-      if (orCondition) {
-        url = `${TABLE_URL}?select=id,name,price,publisher,image,info&image=not.is.null&or=${encodeURIComponent(orCondition)}&order=id.asc&limit=150`;
+    let rows = [];
+    if (typeof window !== "undefined") {
+      const res = await fetch(
+        `/api/search-books?q=${encodeURIComponent(query)}`,
+        { credentials: "same-origin" },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      rows = Array.isArray(payload?.products) ? payload.products : [];
+    } else if (query) {
+      const { mainPatterns, extraPatterns } = buildSearchBookPatterns(query);
+      if (mainPatterns.length > 0 || extraPatterns.length > 0) {
+        const data = await nhostGraphQL(
+          `
+            query SearchBooksQuery($pats: String!, $extra: String!) {
+              search_books(
+                args: {
+                  p_patterns_json: $pats
+                  p_extra_patterns_json: $extra
+                  p_require_image: true
+                  p_limit: 150
+                }
+              ) {
+                id
+                name
+                price
+                publisher
+                image
+                info
+              }
+            }
+          `,
+          {
+            pats: JSON.stringify(mainPatterns),
+            extra: JSON.stringify(extraPatterns),
+          },
+        );
+        rows = data?.search_books || [];
+      } else {
+        const data = await nhostGraphQL(`
+          query DefaultBooksFallback {
+            books(where: { image: { _is_null: false } }, order_by: { id: asc }, limit: 100) {
+              id
+              name
+              price
+              publisher
+              image
+              info
+            }
+          }
+        `);
+        rows = data?.books || [];
       }
+    } else {
+      const data = await nhostGraphQL(`
+        query DefaultBooks {
+          books(where: { image: { _is_null: false } }, order_by: { id: asc }, limit: 100) {
+            id
+            name
+            price
+            publisher
+            image
+            info
+          }
+        }
+      `);
+      rows = data?.books || [];
     }
 
-    const response = await fetch(url, { headers });
-    if (!response.ok) {
-      console.warn("Supabase books query failed:", response.status);
-      return [];
-    }
-
-    const rows = await response.json();
-    const normalized = (rows || [])
+    const normalized = rows
       .map((r) => normalizeDbBook(r))
-      .filter((b) => b && Boolean(b.image));
+      .filter((b) => b && Boolean(b.image))
+      .filter((b) => !query || calculateRelevance(b, query) > 0);
 
     const sorted = rankAndSort(normalized, query);
     if (typeof onProgress === "function") {

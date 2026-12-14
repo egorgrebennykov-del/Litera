@@ -37,12 +37,14 @@ jobs:
       - name: Update EUR/MDL rate
         run: node updateExchangeRate.js
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          NHOST_SUBDOMAIN: ${{ secrets.NHOST_SUBDOMAIN }}
+          NHOST_REGION: ${{ secrets.NHOST_REGION }}
+          NHOST_ADMIN_SECRET: ${{ secrets.NHOST_ADMIN_SECRET }}
 
       - name: Update discounted books
         run: node updateDiscounts.js
         env:
           ZYTE_API_KEY: ${{ secrets.ZYTE_API_KEY }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          NHOST_SUBDOMAIN: ${{ secrets.NHOST_SUBDOMAIN }}
+          NHOST_REGION: ${{ secrets.NHOST_REGION }}
+          NHOST_ADMIN_SECRET: ${{ secrets.NHOST_ADMIN_SECRET }}

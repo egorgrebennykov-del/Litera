@@ -23,7 +23,7 @@ function formatPrice(price, currency, language) {
 export default function Cart({ onSearch }) {
   const { language, t } = useLanguage();
   const location = useLocation();
-  const { user, isLoggedIn: loggedIn } = useAuth();
+  const { user, isLoggedIn: loggedIn, isPrivileged } = useAuth();
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(loggedIn);
   const [error, setError] = useState("");
@@ -209,7 +209,7 @@ export default function Cart({ onSearch }) {
                   />
                   <span className="cart__book-info">
                     <strong>{decodeHtmlEntities(book.title)}</strong>
-                    {isPrivileged(user) && book.shop && <small>{book.shop}</small>}
+                    {isPrivileged && book.shop && <small>{book.shop}</small>}
                   </span>
                 </Link>
                 <div className="cart__quantity" aria-label="Quantity">

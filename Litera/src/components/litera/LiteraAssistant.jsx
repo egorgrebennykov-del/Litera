@@ -3,9 +3,9 @@ import { useNavigate } from "react-router";
 import LiteraCharacter from "./LiteraCharacter";
 import BookImage from "../common/BookImage";
 import { useLanguage } from "../../context/languageContext";
+import { useAuth } from "../../context/AuthContext";
 import { useConfirm, useAlert } from "../../context/ConfirmContext";
 import { addToCart, getCart } from "../../../utils/cart";
-import { isLoggedIn, getCookieUser, isPrivileged } from "../../../utils/auth";
 import "./LiteraAssistant.css";
 
 const STORAGE_KEY = "litera_assistant_history_v2";
@@ -33,6 +33,7 @@ const STORE_NAMES = {
 
 export default function LiteraAssistant() {
   const { language, t } = useLanguage();
+  const { user, isLoggedIn: loggedIn, isPrivileged: isPriv } = useAuth();
   const confirm = useConfirm();
   const customAlert = useAlert();
   const navigate = useNavigate();
@@ -144,21 +145,12 @@ export default function LiteraAssistant() {
     setIsTranslating(true);
     fetch("/api/litera-translate", {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json; charset=utf-8" },
       body: JSON.stringify({ messages: toTranslate, targetLanguage }),
     })
       .then((res) => (res.ok ? res.json() : { translations: [] }))
-      .catch(async () => {
-        // Local dev fallback: call the service directly
-        try {
-          const { translateLiteraDialog } = await import(
-            "../../../server/literaAssistantService"
-          );
-          return await translateLiteraDialog({ messages: toTranslate, targetLanguage });
-        } catch {
-          return { translations: [] };
-        }
-      })
+      .catch(() => ({ translations: [] }))
       .then((data) => {
         if (requestId !== translateRequestRef.current) return;
         const map = new Map(
@@ -359,13 +351,13 @@ export default function LiteraAssistant() {
 
     try {
       let cartContext = {
-        isLoggedIn: isLoggedIn(),
+        isLoggedIn: loggedIn,
         itemCount: 0,
         totalPrice: 0,
         items: [],
       };
 
-      if (isLoggedIn()) {
+      if (loggedIn) {
         try {
           const cartRows = await getCart();
           const items = (cartRows || []).map((row) => ({
@@ -391,10 +383,14 @@ export default function LiteraAssistant() {
         }
       }
 
-      const userObj = getCookieUser();
+      const userObj = user;
       const userContext = {
-        isLoggedIn: isLoggedIn(),
-        name: userObj?.name || userObj?.email?.split("@")[0] || "",
+        isLoggedIn: loggedIn,
+        name:
+          userObj?.name ||
+          [userObj?.firstName, userObj?.lastName].filter(Boolean).join(" ").trim() ||
+          userObj?.email?.split("@")[0] ||
+          "",
         email: userObj?.email || "",
       };
 
@@ -429,69 +425,57 @@ export default function LiteraAssistant() {
       };
 
       let data = null;
-      try {
-        const response = await fetch("/api/litera-chat", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            Accept: "text/event-stream, application/json",
-          },
-          body: JSON.stringify(payload),
-        });
+      const response = await fetch("/api/litera-chat", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          Accept: "text/event-stream, application/json",
+        },
+        body: JSON.stringify(payload),
+      });
 
-        if (!response.ok) {
-          throw new Error(`HTTP error ${response.status}`);
-        }
+      if (!response.ok) {
+        throw new Error(`HTTP error ${response.status}`);
+      }
 
-        const contentType = response.headers.get("content-type") || "";
+      const contentType = response.headers.get("content-type") || "";
 
-        if (contentType.includes("text/event-stream") && response.body) {
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
+      if (contentType.includes("text/event-stream") && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
 
-            const chunks = buffer.split("\n\n");
-            buffer = chunks.pop() || "";
+          const chunks = buffer.split("\n\n");
+          buffer = chunks.pop() || "";
 
-            for (const chunk of chunks) {
-              const trimmed = chunk.trim();
-              if (!trimmed.startsWith("data:")) continue;
-              try {
-                const eventData = JSON.parse(trimmed.replace(/^data:\s*/, ""));
-                if (eventData.type === "status") {
-                  setLoadingStatus(eventData.status);
-                  setEmotion(
-                    eventData.status === "searching" ? "thinking" : "speaking",
-                  );
-                } else if (eventData.type === "result") {
-                  data = eventData;
-                }
-              } catch {
-                // Ignore malformed chunk
+          for (const chunk of chunks) {
+            const trimmed = chunk.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            try {
+              const eventData = JSON.parse(trimmed.replace(/^data:\s*/, ""));
+              if (eventData.type === "status") {
+                setLoadingStatus(eventData.status);
+                setEmotion(
+                  eventData.status === "searching" ? "thinking" : "speaking",
+                );
+              } else if (eventData.type === "result") {
+                data = eventData;
               }
+            } catch {
+              // Ignore malformed chunk
             }
           }
-        } else if (contentType.includes("application/json")) {
-          data = await response.json();
-        } else {
-          throw new Error("Unexpected response content-type");
         }
-      } catch {
-        const { processLiteraChat } = await import(
-          "../../../server/literaAssistantService"
-        );
-        data = await processLiteraChat({
-          ...payload,
-          onStatus: (status) => {
-            setLoadingStatus(status);
-            setEmotion(status === "searching" ? "thinking" : "speaking");
-          },
-        });
+      } else if (contentType.includes("application/json")) {
+        data = await response.json();
+      } else {
+        throw new Error("Unexpected response content-type");
       }
 
       // Handle navigation action if requested
@@ -550,7 +534,7 @@ export default function LiteraAssistant() {
   };
 
   const handleAddToCart = async (book) => {
-    if (!isLoggedIn()) {
+    if (!loggedIn) {
       setLoginAlert(t("assistant.loginRequired"));
       setCartLoginAlertId(book.id || book.url);
       setTimeout(() => {
@@ -902,7 +886,7 @@ export default function LiteraAssistant() {
                                       decoding="async"
                                       fetchPriority="high"
                                     />
-                                    {isPrivileged() && storeLabel && (
+                                    {isPriv && storeLabel && (
                                       <span className="litera-book-card__store-badge">
                                         {storeLabel}
                                       </span>

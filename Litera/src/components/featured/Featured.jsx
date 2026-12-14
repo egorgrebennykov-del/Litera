@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { addToCart, getCart, removeFromCart } from "../../../utils/cart";
-import { getCookieUser, isLoggedIn, isPrivileged } from "../../../utils/auth";
 import getExchangeRate, { getCachedExchangeRate, DEFAULT_RATE } from "../../../utils/getExchangeRate";
 import getBookPicks, { getCachedBookPicks } from "../../../utils/getBookPicks";
 import BookImage from "../common/BookImage";
 import decodeHtmlEntities from "../../../utils/decodeHtmlEntities";
 import { hasValidImageUrl } from "../../../utils/enhancedImageUrl";
 import { useLanguage } from "../../context/languageContext";
+import { useAuth } from "../../context/AuthContext";
 import "./Featured.css";
 
 function getEuroPrice(book, rate) {
@@ -28,6 +28,7 @@ function formatEuroPrice(price) {
 
 export default function Featured() {
   const { t } = useLanguage();
+  const { user, isLoggedIn: loggedIn, isPrivileged: isPriv } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [books, setBooks] = useState(() => getCachedBookPicks() ?? []);
@@ -42,10 +43,9 @@ export default function Featured() {
   const [cartLoaded, setCartLoaded] = useState(false);
   const [addingUrls, setAddingUrls] = useState(() => new Set());
   const [cartError, setCartError] = useState("");
-  const userId = getCookieUser()?.id;
-  const needsCartCheck = isLoggedIn() && Boolean(userId);
+  const userId = user?.id;
+  const needsCartCheck = loggedIn && Boolean(userId);
   const cartReady = !needsCartCheck || cartLoaded;
-  const [failedBookUrls, setFailedBookUrls] = useState(() => new Set());
 
   useEffect(() => {
     if (status !== "ready" || !location.state?.restoreFeaturedScroll) return;
@@ -97,7 +97,7 @@ export default function Featured() {
   }, [needsCartCheck, userId]);
 
   const handleToggleCart = async (book) => {
-    if (!isLoggedIn()) {
+    if (!loggedIn) {
       navigate("/cart");
       return;
     }
@@ -186,7 +186,7 @@ export default function Featured() {
   };
 
   const eligibleBooks = books.filter((book) => {
-    if (!book.image || !hasValidImageUrl(book.image) || failedBookUrls.has(book.url)) {
+    if (!book.image || !hasValidImageUrl(book.image)) {
       return false;
     }
     const price = getEuroPrice(book, rate);
@@ -263,18 +263,16 @@ export default function Featured() {
                       className="results__img"
                       src={book.image}
                       alt={book.title}
+                      title={book.title}
                       author={book.author}
                       publisher={book.publisher}
                       id={book.id}
                       loading={index < 6 ? "eager" : "lazy"}
                       decoding="async"
                       fetchPriority={index < 4 ? "high" : "auto"}
-                      onError={() => {
-                        setFailedBookUrls((prev) => new Set(prev).add(book.url));
-                      }}
                     />
                     <h2 className="results__title">{decodeHtmlEntities(book.title)}</h2>
-                    {isPrivileged() && book.store && (
+                    {isPriv && book.store && (
                       <span className="results__store">{book.store}</span>
                     )}
                     <span className="results__price">

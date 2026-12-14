@@ -25,11 +25,11 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install xlsx dotenv @supabase/supabase-js
+        run: npm install xlsx dotenv
 
       - name: Sync Transbaltik books and exchange rate
         run: node syncTransbaltikBooks.js
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          NHOST_SUBDOMAIN: ${{ secrets.NHOST_SUBDOMAIN }}
+          NHOST_REGION: ${{ secrets.NHOST_REGION }}
+          NHOST_ADMIN_SECRET: ${{ secrets.NHOST_ADMIN_SECRET }}

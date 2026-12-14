@@ -1,16 +1,6 @@
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
+import { restUrl } from "./restBase.js";
 
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/announcements`;
-const headers = {
-  apikey: SUPABASE_KEY,
-  Authorization: `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json",
-};
+const TABLE_URL = restUrl("announcements");
 
 function safeParse(val) {
   if (!val) return {};
@@ -25,10 +15,6 @@ function safeParse(val) {
   return {};
 }
 
-/**
- * Normalizes an announcement row from Supabase.
- * Supports localized `content_ru` and `content_en` as well as legacy `content`.
- */
 export function normalizeAnnouncement(row) {
   if (!row) return null;
 
@@ -43,7 +29,7 @@ export function normalizeAnnouncement(row) {
 
   const order = Number(ru.order ?? en.order ?? legacy.order ?? 0);
   const active =
-    (ru.active !== false) && (en.active !== false) && (legacy.active !== false);
+    ru.active !== false && en.active !== false && legacy.active !== false;
 
   const text_ru = ru.text || legacy.text || "";
   const text_en = en.text || legacy.text || "";
@@ -61,7 +47,6 @@ export function normalizeAnnouncement(row) {
     type,
     order,
     active,
-    // Localized content objects
     ru: {
       type,
       text: text_ru,
@@ -74,32 +59,29 @@ export function normalizeAnnouncement(row) {
       imageUrl: imageUrl_en,
       linkUrl: linkUrl_en,
     },
-    // Distinct language field accessors
     text_ru,
     text_en,
     imageUrl_ru,
     imageUrl_en,
     linkUrl_ru,
     linkUrl_en,
-    // Universal accessors with language fallback
     text: text_ru || text_en,
     imageUrl: imageUrl_ru || imageUrl_en,
     linkUrl: linkUrl_ru || linkUrl_en,
   };
 }
 
-/**
- * Fetch all announcements for the Privileged panel.
- */
 export async function fetchAllAnnouncementsAdmin() {
   try {
-    const res = await fetch(`${TABLE_URL}?select=*&order=created_at.desc`, { headers });
+    const res = await fetch(
+      `${TABLE_URL}?select=id,created_at,user_id,content_ru,content_en,from,until&order=created_at.desc`,
+      { credentials: "same-origin" },
+    );
     if (!res.ok) return [];
     const list = await res.json();
     if (!Array.isArray(list)) return [];
 
     const normalized = list.map(normalizeAnnouncement).filter(Boolean);
-    // Sort by order ascending, then created_at desc
     return normalized.sort((a, b) => {
       if (a.order !== b.order) return a.order - b.order;
       return new Date(b.created_at) - new Date(a.created_at);
@@ -138,8 +120,13 @@ const DEFAULT_ACTIVE_ANNOUNCEMENTS = [
   }),
 ];
 
-let cachedActiveAnnouncements = null;
-let activeCacheExpiry = 0;
+let cachedActiveAnnouncements =
+  typeof window !== "undefined" &&
+  Array.isArray(window.__LITERA_INITIAL_ANNOUNCEMENTS__)
+    ? window.__LITERA_INITIAL_ANNOUNCEMENTS__
+    : null;
+let activeCacheExpiry =
+  cachedActiveAnnouncements !== null ? Date.now() + ACTIVE_CACHE_TTL_MS : 0;
 let activeInflight = null;
 
 export function getCachedActiveAnnouncements() {
@@ -173,10 +160,6 @@ export function invalidateAnnouncementsCache() {
   }
 }
 
-/**
- * Fetch currently active announcements for the frontend (Home page).
- * Filters strictly by dates: from <= now && until >= now.
- */
 export async function fetchActiveAnnouncements() {
   if (cachedActiveAnnouncements !== null && Date.now() < activeCacheExpiry) {
     return cachedActiveAnnouncements;
@@ -185,33 +168,30 @@ export async function fetchActiveAnnouncements() {
 
   activeInflight = (async () => {
     try {
-      const res = await fetch(`${TABLE_URL}?select=*&order=created_at.desc`, { headers });
+      const res = await fetch(
+        `${TABLE_URL}?select=id,created_at,user_id,content_ru,content_en,from,until&order=created_at.desc`,
+        { credentials: "same-origin" },
+      );
       if (!res.ok) return cachedActiveAnnouncements || [];
       const list = await res.json();
       if (!Array.isArray(list)) return cachedActiveAnnouncements || [];
 
       const now = new Date();
+      const normalized = list.map(normalizeAnnouncement).filter((item) => {
+        if (!item || !item.active) return false;
+        if (item.from) {
+          const fromDate = new Date(item.from);
+          if (fromDate > now) return false;
+        }
+        if (item.until) {
+          const untilDate = new Date(item.until);
+          if (untilDate < now) return false;
+        } else {
+          return false;
+        }
+        return true;
+      });
 
-      const normalized = list
-        .map(normalizeAnnouncement)
-        .filter((item) => {
-          if (!item || !item.active) return false;
-          // From date check
-          if (item.from) {
-            const fromDate = new Date(item.from);
-            if (fromDate > now) return false;
-          }
-          // Until date check (strictly required by requirements)
-          if (item.until) {
-            const untilDate = new Date(item.until);
-            if (untilDate < now) return false;
-          } else {
-            return false; // Until is mandatory
-          }
-          return true;
-        });
-
-      // Sort by order ascending
       const sorted = normalized.sort((a, b) => {
         if (a.order !== b.order) return a.order - b.order;
         return new Date(b.created_at) - new Date(a.created_at);
@@ -237,12 +217,8 @@ export async function fetchActiveAnnouncements() {
   return activeInflight;
 }
 
-/**
- * Create a new announcement with both Russian and English variants.
- * 'until' is mandatory!
- */
 export async function createAnnouncement({
-  type = "small", // "small" | "large"
+  type = "small",
   text_ru = "",
   text_en = "",
   imageUrl_ru = "",
@@ -289,67 +265,65 @@ export async function createAnnouncement({
   const fromDate = from ? new Date(from).toISOString() : new Date().toISOString();
   const untilDate = new Date(until).toISOString();
 
-  const content_ru = {
-    type: type === "large" ? "large" : "small",
-    text: final_text_ru,
-    imageUrl: final_image_ru,
-    linkUrl: final_link_ru,
-    order: Number(order) || 0,
-    active: true,
-  };
-
-  const content_en = {
-    type: type === "large" ? "large" : "small",
-    text: final_text_en,
-    imageUrl: final_image_en,
-    linkUrl: final_link_en,
-    order: Number(order) || 0,
-    active: true,
-  };
-
   const payload = {
     user_id: userId || null,
     from: fromDate,
     until: untilDate,
-    content_ru,
-    content_en,
+    content_ru: {
+      type: type === "large" ? "large" : "small",
+      text: final_text_ru,
+      imageUrl: final_image_ru,
+      linkUrl: final_link_ru,
+      order: Number(order) || 0,
+      active: true,
+    },
+    content_en: {
+      type: type === "large" ? "large" : "small",
+      text: final_text_en,
+      imageUrl: final_image_en,
+      linkUrl: final_link_en,
+      order: Number(order) || 0,
+      active: true,
+    },
   };
 
   const res = await fetch(TABLE_URL, {
     method: "POST",
-    headers: { ...headers, Prefer: "return=representation" },
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+    },
     body: JSON.stringify(payload),
   });
-
+  const data = await res.json().catch(() => null);
   if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || "Не удалось создать объявление");
+    throw new Error(data?.error || "Не удалось создать объявление");
   }
-
-  const created = await res.json();
   invalidateAnnouncementsCache();
-  return normalizeAnnouncement(created?.[0]);
+  const row = Array.isArray(data) ? data[0] : data;
+  return normalizeAnnouncement(row);
 }
 
-/**
- * Update an existing announcement with Russian and English variants.
- */
-export async function updateAnnouncement(id, {
-  type = "small",
-  text_ru = "",
-  text_en = "",
-  imageUrl_ru = "",
-  imageUrl_en = "",
-  linkUrl_ru = "",
-  linkUrl_en = "",
-  order = 0,
-  from,
-  until,
-  active = true,
-  text = "",
-  imageUrl = "",
-  linkUrl = "",
-}) {
+export async function updateAnnouncement(
+  id,
+  {
+    type = "small",
+    text_ru = "",
+    text_en = "",
+    imageUrl_ru = "",
+    imageUrl_en = "",
+    linkUrl_ru = "",
+    linkUrl_en = "",
+    order = 0,
+    from,
+    until,
+    active = true,
+    text = "",
+    imageUrl = "",
+    linkUrl = "",
+  },
+) {
   if (!id) throw new Error("ID объявления обязателен");
   if (!until) {
     throw new Error("Срок окончания показа объявления обязателен для заполнения");
@@ -383,67 +357,57 @@ export async function updateAnnouncement(id, {
   const fromDate = from ? new Date(from).toISOString() : new Date().toISOString();
   const untilDate = new Date(until).toISOString();
 
-  const content_ru = {
-    type: type === "large" ? "large" : "small",
-    text: final_text_ru,
-    imageUrl: final_image_ru,
-    linkUrl: final_link_ru,
-    order: Number(order) || 0,
-    active: active !== false,
-  };
-
-  const content_en = {
-    type: type === "large" ? "large" : "small",
-    text: final_text_en,
-    imageUrl: final_image_en,
-    linkUrl: final_link_en,
-    order: Number(order) || 0,
-    active: active !== false,
-  };
-
   const payload = {
     from: fromDate,
     until: untilDate,
-    content_ru,
-    content_en,
+    content_ru: {
+      type: type === "large" ? "large" : "small",
+      text: final_text_ru,
+      imageUrl: final_image_ru,
+      linkUrl: final_link_ru,
+      order: Number(order) || 0,
+      active: active !== false,
+    },
+    content_en: {
+      type: type === "large" ? "large" : "small",
+      text: final_text_en,
+      imageUrl: final_image_en,
+      linkUrl: final_link_en,
+      order: Number(order) || 0,
+      active: active !== false,
+    },
   };
 
   const res = await fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(id)}`, {
     method: "PATCH",
-    headers: { ...headers, Prefer: "return=representation" },
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+    },
     body: JSON.stringify(payload),
   });
-
+  const data = await res.json().catch(() => null);
   if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || "Не удалось обновить объявление");
+    throw new Error(data?.error || "Не удалось обновить объявление");
   }
-
-  const updated = await res.json();
   invalidateAnnouncementsCache();
-  return normalizeAnnouncement(updated?.[0]);
+  const row = Array.isArray(data) ? data[0] : data;
+  return normalizeAnnouncement(row);
 }
 
-/**
- * Delete an announcement.
- */
 export async function deleteAnnouncement(id) {
   if (!id) return;
   const res = await fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(id)}`, {
     method: "DELETE",
-    headers,
+    credentials: "same-origin",
   });
-
   if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || "Не удалось удалить объявление");
+    throw new Error("Не удалось удалить объявление");
   }
   invalidateAnnouncementsCache();
 }
 
-/**
- * Reorder a list of announcements by index.
- */
 export async function reorderAnnouncements(orderedList) {
   if (!Array.isArray(orderedList)) return;
 
@@ -468,7 +432,8 @@ export async function reorderAnnouncements(orderedList) {
 
     return fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(item.id)}`, {
       method: "PATCH",
-      headers,
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content_ru, content_en }),
     });
   });

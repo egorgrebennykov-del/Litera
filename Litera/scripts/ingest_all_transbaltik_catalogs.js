@@ -1,15 +1,16 @@
+import dotenv from 'dotenv';
 import fs from 'node:fs';
 import path from 'node:path';
 import https from 'node:https';
+import { fileURLToPath } from 'node:url';
 import * as XLSX from 'xlsx';
+import { nhostGraphQL } from '../utils/nhostClient.js';
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.env') });
 
 const xlsxObj = XLSX?.default || XLSX;
 const { readFile, utils } = xlsxObj;
-
-const SUPABASE_URL = process.env.SUPABASE_URL || "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY = process.env.SUPABASE_KEY || "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
 
 const DEFAULT_RATE = 84.0;
 const CACHE_DIR = 'c:/Users/testuser/Desktop/KazBook/catalogs';
@@ -281,22 +282,22 @@ export function smartParseSheet(sheet, defaultPublisher, rate = DEFAULT_RATE, fi
 
 async function insertBatch(books) {
   if (!books.length) return 0;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/books`, {
-    method: 'POST',
-    headers: {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
-      'Content-Type': 'application/json',
-      'Prefer': 'return=minimal'
-    },
-    body: JSON.stringify(books)
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    console.warn(`[Batch Insert Error ${res.status}]:`, err.slice(0, 160));
+  try {
+    await nhostGraphQL(
+      `
+        mutation IngestCatalogBooks($objects: [books_insert_input!]!) {
+          insert_books(objects: $objects) {
+            affected_rows
+          }
+        }
+      `,
+      { objects: books },
+    );
+    return books.length;
+  } catch (err) {
+    console.warn(`[Batch Insert Error]:`, err.message.slice(0, 160));
     return 0;
   }
-  return books.length;
 }
 
 async function run() {

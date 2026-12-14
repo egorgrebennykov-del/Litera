@@ -1,34 +1,13 @@
-async function getBcrypt() {
-  const mod = await import("bcryptjs");
-  return mod.default || mod;
-}
-
-async function getEmailJs() {
-  const mod = await import("@emailjs/browser");
-  return mod.default || mod;
-}
-
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/user`;
-const KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-const headers = {
-  apikey: KEY,
-  Authorization: `Bearer ${KEY}`,
-  "Content-Type": "application/json",
-};
-
-const EMAILJS_SERVICE_ID =
-  import.meta.env.VITE_EMAILJS_SERVICE_ID || "default_service";
-const EMAILJS_TEMPLATE_ID =
-  import.meta.env.VITE_EMAILJS_TEMPLATE_ID || "template_tco32u6";
-const EMAILJS_PUBLIC_KEY =
-  import.meta.env.VITE_EMAILJS_PUBLIC_KEY || "mq7sRq7QGzp9XQUTh";
+import { restUrl } from "./restBase.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+let currentSessionUser = null;
+
+function clearLegacyUserCookie() {
+  if (typeof document === "undefined") return;
+  document.cookie = "user=; max-age=0; path=/; SameSite=Lax";
+}
 
 export const checkEmail = (email) => {
   const normalized = (email || "").trim().toLowerCase();
@@ -41,7 +20,7 @@ export function generateVerificationCode() {
 }
 
 export const isLoggedIn = () =>
-  document.cookie.split("; ").some((c) => c.startsWith("user="));
+  Boolean(currentSessionUser && currentSessionUser.id);
 
 export function resolveUserRoles(user) {
   if (!user) return ["user"];
@@ -51,12 +30,11 @@ export function resolveUserRoles(user) {
     user.status === "привилегированный" ||
     user.role === "privileged";
 
-  // Если пользователь не имеет статуса привилегированного, его роль всегда только 'user'
   if (!isPrivilegedStatus) {
     return ["user"];
   }
 
-  const rawRole = user.role ?? user.roles;
+  const rawRole = user.roles ?? user.role;
   let parsedRoles = [];
 
   if (Array.isArray(rawRole)) {
@@ -75,7 +53,6 @@ export function resolveUserRoles(user) {
   }
 
   const roleSet = new Set();
-  // Любой привилегированный пользователь также всегда имеет статус/роль VIP
   roleSet.add("vip");
 
   for (const r of parsedRoles) {
@@ -95,8 +72,6 @@ export function resolveUserRoles(user) {
     }
   }
 
-  // Привилегированный пользователь автоматически не может иметь роль 'user'.
-  // Он должен иметь роль VIP, или разработчик, или админ.
   if (roleSet.size === 0) {
     return ["vip"];
   }
@@ -120,87 +95,101 @@ export function formatStatusName(status, language = "ru") {
   return language === "ru" ? "Юзер" : "User";
 }
 
-export const setUserCookie = ({ id, firstName, lastName, email, role, status, roles }) => {
+export const setUserCookie = ({
+  id,
+  firstName,
+  lastName,
+  email,
+  role,
+  status,
+  roles,
+}) => {
+  if (!id) {
+    currentSessionUser = null;
+    clearLegacyUserCookie();
+    return;
+  }
   const userStatus = status || (role === "privileged" ? "privileged" : "user");
   const resolvedRoles = roles || resolveUserRoles({ role, status: userStatus });
-  const value = encodeURIComponent(
-    JSON.stringify({
-      id,
-      firstName: firstName || "",
-      lastName: lastName || "",
-      email: email || "",
-      status: userStatus,
-      role: resolvedRoles[0] || "user",
-      roles: resolvedRoles,
-    }),
-  );
-  document.cookie = `user=${value}; max-age=${7 * 24 * 60 * 60}; path=/; SameSite=Lax`;
+  currentSessionUser = {
+    id,
+    firstName: firstName || "",
+    lastName: lastName || "",
+    email: email || "",
+    status: userStatus,
+    role: resolvedRoles[0] || "user",
+    roles: resolvedRoles,
+  };
+  clearLegacyUserCookie();
 };
 
-async function findByEmail(email, { includePassword = true } = {}) {
-  const normalized = (email || "").trim();
-  if (!normalized) return null;
+export function getCookieUser() {
+  return currentSessionUser;
+}
 
-  const selectFields = includePassword
-    ? "id,firstName,lastName,email,password_hash,status,role"
-    : "id,firstName,lastName,email,status,role";
-
-  // 1. Try direct Supabase PostgREST
-  try {
-    const response = await fetch(
-      `${TABLE_URL}?select=${selectFields}&email=ilike.${encodeURIComponent(normalized)}&limit=1`,
-      { headers },
-    );
-    if (response.ok) {
-      const rows = await response.json();
-      return rows?.[0] ?? null;
-    }
-  } catch (err) {
-    console.warn("[findByEmail] direct Supabase fetch error, trying backend proxy:", err?.message);
+export async function hydrateSession() {
+  if (typeof fetch !== "function" || typeof window === "undefined") {
+    return currentSessionUser;
   }
-
-  // 2. Fallback to backend proxy (/api/auth/find-by-email)
   try {
-    const proxyRes = await fetch(
-      `/api/auth/find-by-email?email=${encodeURIComponent(normalized)}&includePassword=${includePassword ? "1" : "0"}`,
-    );
-    if (proxyRes.ok) {
-      const result = await proxyRes.json();
-      return result?.user ?? null;
+    const res = await fetch("/api/auth/me", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      currentSessionUser = null;
+      clearLegacyUserCookie();
+      return null;
     }
-  } catch (err) {
-    console.warn("[findByEmail] backend proxy error:", err?.message);
+    const payload = await res.json().catch(() => null);
+    if (payload?.authenticated && payload?.user?.id) {
+      setUserCookie(payload.user);
+      return currentSessionUser;
+    }
+    currentSessionUser = null;
+    clearLegacyUserCookie();
+    return null;
+  } catch {
+    return currentSessionUser;
   }
-
-  throw new Error("Server error, try again later");
 }
 
 export async function checkEmailAvailable(email) {
   const normalized = checkEmail(email);
-  try {
-    const existing = await findByEmail(normalized, { includePassword: false });
-    if (existing) {
-      throw new Error("This email is already registered");
-    }
-  } catch (err) {
-    if (err.message === "This email is already registered") {
-      throw err;
-    }
-    console.warn("[checkEmailAvailable] lookup error, allowing proceeding to verification:", err?.message);
+  const res = await fetch("/api/auth/check-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ email: normalized }),
+  });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(payload?.error || "Server error, try again later");
+  }
+  if (!payload?.available) {
+    throw new Error("This email is already registered");
   }
   return normalized;
 }
 
 export async function checkUserExistsForReset(email) {
   const normalized = checkEmail(email);
-  const user = await findByEmail(normalized);
-  if (!user) {
+  const res = await fetch("/api/auth/check-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ email: normalized }),
+  });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(payload?.error || "Server error, try again later");
+  }
+  if (payload?.available) {
     throw new Error("No account found with this email");
   }
   return {
-    id: user.id,
-    email: user.email || normalized,
-    firstName: user.firstName || "",
+    email: normalized,
+    firstName: "",
   };
 }
 
@@ -234,65 +223,32 @@ export async function sendVerificationCodeEmail({
         ? `Здравствуйте, ${cleanName}!\n\nВаш 6-значный код для подтверждения электронной почты при регистрации в книжном магазине Litera:\n\n${cleanCode}\n\nВведите этот код в окне подтверждения на сайте, чтобы завершить создание аккаунта.`
         : `Hello, ${cleanName}!\n\nYour 6-digit verification code to confirm your email on Litera bookstore is:\n\n${cleanCode}\n\nEnter this code in the verification window on the website to complete your registration.`;
 
-  const timeStr = new Date().toLocaleString(isRu ? "ru-RU" : "en-US");
-  const templateParams = {
-    to_email: cleanEmail,
-    email: cleanEmail,
-    user_email: cleanEmail,
-    recipient: cleanEmail,
-    to: cleanEmail,
-    to_name: cleanName,
-    user_name: cleanName,
-    name: "Litera Bookstore",
-    from_name: "Litera Bookstore",
-    admin_name: "Litera Bookstore",
-    sender_name: "Litera Bookstore",
-    subject,
-    title: subject,
-    message: text,
-    text,
-    reply: text,
-    content: text,
-    code: cleanCode,
-    verification_code: cleanCode,
-    otp: cleanCode,
-    time: timeStr,
-    reply_to: "litera.eu@gmail.com",
-  };
-
-  if (typeof window !== "undefined") {
-    const emailjs = await getEmailJs();
-    const candidateServices = Array.from(
-      new Set([EMAILJS_SERVICE_ID, "default_service", "service_zzl5x89"]),
-    );
-    for (const serviceId of candidateServices) {
-      try {
-        await emailjs.send(serviceId, EMAILJS_TEMPLATE_ID, templateParams, {
-          publicKey: EMAILJS_PUBLIC_KEY,
-        });
-        return { success: true };
-      } catch (err) {
-        console.warn(
-          `[EmailJS Verification] Service ${serviceId} attempt failed:`,
-          err?.text || err?.message || err,
-        );
-      }
-    }
-  }
-
-  const res = await fetch("/api/send-inquiry-email", {
+  const res = await fetch("/api/email/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
     body: JSON.stringify({
       to: cleanEmail,
-      userName: cleanName,
-      adminName: "Litera Bookstore",
-      subject,
-      text,
+      template:
+        purpose === "reset" ? "password_recovery" : "registration_verification",
+      data: {
+        code: cleanCode,
+        firstName: cleanName,
+        language: isRu ? "ru" : "en",
+        subject,
+        text,
+      },
     }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (data?.error === "EMAIL_CODE_DAILY_LIMIT") {
+      throw new Error(
+        isRu
+          ? "Превышен дневной лимит отправки кодов на этот email. Попробуйте завтра."
+          : "Daily verification code limit exceeded for this email. Please try again tomorrow.",
+      );
+    }
     throw new Error(
       data?.message ||
         data?.error ||
@@ -309,28 +265,19 @@ export async function resetPasswordByEmail(email, newPassword) {
   if (!newPassword || newPassword.length < 8) {
     throw new Error("Password must be at least 8 characters");
   }
-  const user = await findByEmail(normalized);
-  if (!user) {
-    throw new Error("No account found with this email");
+  const response = await fetch("/api/auth/reset-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ email: normalized, newPassword }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || !payload?.user) {
+    throw new Error(payload?.error || "Could not update password");
   }
-
-  const bcrypt = await getBcrypt();
-  const password_hash = await bcrypt.hash(newPassword, 10);
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(user.id)}`,
-    {
-      method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
-      body: JSON.stringify({ password_hash }),
-    },
-  );
-  if (!response.ok) {
-    throw new Error("Could not update password");
-  }
-  const rows = await response.json().catch(() => []);
-  const updatedUser = rows[0] || user;
-  setUserCookie(updatedUser);
-  return updatedUser;
+  setUserCookie(payload.user);
+  invalidateProfileCache();
+  return payload.user;
 }
 
 export function parseUserPhones(rawPhone) {
@@ -373,126 +320,92 @@ export function parseUserPhones(rawPhone) {
 
 export async function register({ firstName, lastName, email, password, phone }) {
   const normalized = checkEmail(email);
-  try {
-    const existing = await findByEmail(normalized, { includePassword: false });
-    if (existing) {
-      throw new Error("This email is already registered");
-    }
-  } catch (err) {
-    if (err.message === "This email is already registered") {
-      throw err;
-    }
+  const response = await fetch("/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({
+      firstName: (firstName || "").trim(),
+      lastName: (lastName || "").trim(),
+      email: normalized,
+      password,
+      phone: phone && phone.trim() ? phone.trim() : "",
+    }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (response.status === 409) {
+    throw new Error("This email is already registered");
   }
-
-  const phoneArray = phone && phone.trim() ? [phone.trim()] : [];
-  const bcrypt = await getBcrypt();
-  const passwordHash = await bcrypt.hash(password, 10);
-  const payload = {
-    firstName: firstName.trim(),
-    lastName: lastName.trim(),
-    email: normalized,
-    password_hash: passwordHash,
-    phone: phoneArray,
-    status: "user",
-    role: ["user"],
-  };
-
-  let createdUser = null;
-
-  // 1. Try direct Supabase
-  try {
-    const response = await fetch(TABLE_URL, {
-      method: "POST",
-      headers: { ...headers, Prefer: "return=representation" },
-      body: JSON.stringify(payload),
-    });
-
-    if (
-      response.status === 409 ||
-      (await response.clone().text().catch(() => "")).includes("23505")
-    ) {
-      throw new Error("This email is already registered");
-    }
-
-    if (response.ok) {
-      const rows = await response.json();
-      createdUser = rows?.[0] || null;
-    }
-  } catch (err) {
-    if (err.message === "This email is already registered") throw err;
-    console.warn("[auth.register] direct Supabase insert error, trying backend proxy:", err?.message);
+  if (!response.ok || !payload?.user) {
+    throw new Error(payload?.error || "Could not create the account");
   }
-
-  // 2. Fallback to backend proxy (/api/auth/register)
-  if (!createdUser) {
-    try {
-      const proxyRes = await fetch("/api/auth/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      if (proxyRes.status === 409) {
-        throw new Error("This email is already registered");
-      }
-
-      if (proxyRes.ok) {
-        const resData = await proxyRes.json();
-        createdUser = resData?.user || null;
-      }
-    } catch (err) {
-      if (err.message === "This email is already registered") throw err;
-      console.warn("[auth.register] backend proxy register failed:", err?.message);
-    }
-  }
-
-  if (!createdUser) {
-    throw new Error("Could not create the account");
-  }
-
-  setUserCookie(createdUser);
-  return createdUser;
+  setUserCookie(payload.user);
+  invalidateProfileCache();
+  return payload.user;
 }
 
 export async function login(email, password) {
   const identifier = (email || "").trim();
-  if (!identifier) {
+  if (!identifier || !password) {
     throw new Error("Enter an email or login");
   }
-  const [user, bcrypt] = await Promise.all([findByEmail(identifier), getBcrypt()]);
-  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
-    throw new Error("Invalid email or password");
+  const response = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ identifier, password }),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || !payload?.user) {
+    throw new Error(payload?.error || "Invalid email or password");
   }
-  setUserCookie(user);
-}
-
-export function getCookieUser() {
-  const pair = document.cookie.split("; ").find((c) => c.startsWith("user="));
-  if (!pair) return null;
-  try {
-    return JSON.parse(decodeURIComponent(pair.slice(5)));
-  } catch {
-    return null;
-  }
+  setUserCookie(payload.user);
+  invalidateProfileCache();
+  return payload.user;
 }
 
 export function logout() {
-  document.cookie = "user=; max-age=0; path=/; SameSite=Lax";
+  currentSessionUser = null;
+  clearLegacyUserCookie();
+  invalidateProfileCache();
+  if (typeof fetch === "function") {
+    fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+    }).catch(() => {});
+  }
 }
 
-export async function getProfile() {
+let profileCache = null;
+let profileCacheExpiry = 0;
+let profileInflight = null;
+const PROFILE_CACHE_TTL_MS = 60_000;
+
+export function invalidateProfileCache() {
+  profileCache = null;
+  profileCacheExpiry = 0;
+  profileInflight = null;
+}
+
+async function fetchProfile() {
   const cookieUser = getCookieUser();
-  if (!cookieUser) return null;
+  if (!cookieUser?.id) return null;
 
   const response = await fetch(
-    `${TABLE_URL}?select=id,firstName,lastName,email,phone,adresses,status,role&id=eq.${encodeURIComponent(cookieUser.id)}&limit=1`,
-    { headers },
+    `${restUrl("user")}?select=id,firstName,lastName,email,phone,adresses,status,role&id=eq.${encodeURIComponent(cookieUser.id)}&limit=1`,
+    { credentials: "same-origin" },
   );
-  const row = response.ok ? (await response.json())[0] : null;
+  if (response.status === 401) {
+    logout();
+    return null;
+  }
+  const rows = response.ok ? await response.json() : [];
+  const row = Array.isArray(rows) ? rows[0] : null;
   if (response.ok && !row) {
     logout();
     return null;
   }
+
   const phones = parseUserPhones(row?.phone);
   const primaryPhone =
     phones[0] || (typeof row?.phone === "string" ? row.phone.trim() : "");
@@ -527,6 +440,32 @@ export async function getProfile() {
   };
 }
 
+export async function getProfile() {
+  const cookieUser = getCookieUser();
+  if (!cookieUser?.id) return null;
+  const now = Date.now();
+  if (
+    profileCache &&
+    profileCache.id === cookieUser.id &&
+    now < profileCacheExpiry
+  ) {
+    return profileCache.profile;
+  }
+  if (profileInflight) return profileInflight;
+
+  profileInflight = fetchProfile()
+    .then((profile) => {
+      profileCache = { id: cookieUser.id, profile };
+      profileCacheExpiry = Date.now() + PROFILE_CACHE_TTL_MS;
+      return profile;
+    })
+    .finally(() => {
+      profileInflight = null;
+    });
+
+  return profileInflight;
+}
+
 export function isPrivileged(user) {
   const u = user ?? getCookieUser();
   if (!u) return false;
@@ -548,12 +487,12 @@ export function hasRole(user, roleName) {
 
 export async function getAllUsers() {
   try {
-    const response = await fetch(
-      `${TABLE_URL}?select=id,created_at,firstName,lastName,email,phone,status,role&order=created_at.desc`,
-      { headers },
+    const res = await fetch(
+      `${restUrl("user")}?select=id,created_at,firstName,lastName,email,phone,status,role&order=created_at.desc`,
+      { credentials: "same-origin" },
     );
-    if (!response.ok) return [];
-    const list = await response.json();
+    if (!res.ok) return [];
+    const list = await res.json();
     if (!Array.isArray(list)) return [];
     return list.map((u) => {
       const userStatus =
@@ -573,25 +512,29 @@ export async function getAllUsers() {
 }
 
 export async function updateUserStatus(userId, newStatus) {
-  const payload = { status: newStatus };
+  const setPayload = { status: newStatus };
   if (newStatus === "user") {
-    payload.role = ["user"];
+    setPayload.role = JSON.stringify(["user"]);
   } else if (newStatus === "privileged") {
-    payload.role = ["vip"];
+    setPayload.role = JSON.stringify(["vip"]);
   }
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(userId)}`,
+  const res = await fetch(
+    `${restUrl("user")}?id=eq.${encodeURIComponent(userId)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
-      body: JSON.stringify(payload),
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify(setPayload),
     },
   );
-  if (!response.ok) {
-    const err = await response.json().catch(() => null);
-    throw new Error(err?.message || "Could not update user status");
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Could not update user status");
   }
-  return (await response.json())[0];
+  return Array.isArray(data) ? data[0] : data;
 }
 
 export async function updateUserRoles(userId, newRoles) {
@@ -602,20 +545,27 @@ export async function updateUserRoles(userId, newRoles) {
   if (rolesArray.length === 0) {
     rolesArray = ["vip"];
   }
-  const payload = { role: rolesArray, status: "privileged" };
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(userId)}`,
+  const setPayload = {
+    role: JSON.stringify(rolesArray),
+    status: "privileged",
+  };
+  const res = await fetch(
+    `${restUrl("user")}?id=eq.${encodeURIComponent(userId)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
-      body: JSON.stringify(payload),
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify(setPayload),
     },
   );
-  if (!response.ok) {
-    const err = await response.json().catch(() => null);
-    throw new Error(err?.message || "Could not update user roles");
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || "Could not update user roles");
   }
-  return (await response.json())[0];
+  return Array.isArray(data) ? data[0] : data;
 }
 
 export async function updateUserRole(userId, newRole) {
@@ -634,99 +584,41 @@ export async function createUserByAdmin({
   status = "user",
   roles = ["user"],
 }) {
-  const cleanEmail = (email || "").trim();
-  if (!cleanEmail) {
-    throw new Error("Email/login is required");
-  }
-  if (!password || password.length < 4) {
-    throw new Error("Password must be at least 4 characters");
-  }
-
-  // Check if a user with this email/login already exists
-  const existing = await findByEmail(cleanEmail);
-  if (existing) {
-    throw new Error("User with this email/login already exists");
-  }
-
-  const phoneArray =
-    Array.isArray(phone)
-      ? phone
-      : typeof phone === "string" && phone.trim()
-        ? [phone.trim()]
-        : [];
-
-  // Hash the password with bcrypt (10 salt rounds)
-  const bcrypt = await getBcrypt();
-  const hashedPassword = await bcrypt.hash(password, 10);
-
-  const isPriv = status === "privileged";
-  let finalRoles;
-  if (isPriv) {
-    const filtered = (Array.isArray(roles) ? roles : [roles]).filter(
-      (r) => r === "vip" || r === "admin" || r === "developer",
-    );
-    finalRoles = filtered.length > 0 ? filtered : ["vip"];
-  } else {
-    finalRoles = ["user"];
-  }
-
-  const payload = {
-    firstName: (firstName || "").trim() || cleanEmail,
-    lastName: (lastName || "").trim(),
-    email: cleanEmail,
-    password_hash: hashedPassword,
-    phone: phoneArray,
-    status: isPriv ? "privileged" : "user",
-    role: finalRoles,
-  };
-
-  const response = await fetch(TABLE_URL, {
+  const res = await fetch("/api/admin/users", {
     method: "POST",
-    headers: { ...headers, Prefer: "return=representation" },
-    body: JSON.stringify(payload),
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      firstName,
+      lastName,
+      email,
+      password,
+      phone,
+      status,
+      roles,
+    }),
   });
-
-  if (
-    response.status === 409 ||
-    (await response.clone().text()).includes("23505")
-  ) {
-    throw new Error("User with this email/login already exists");
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || !payload?.user) {
+    throw new Error(payload?.error || "Could not create user in database");
   }
-
-  if (!response.ok) {
-    const errText = await response.text();
-    console.error("Could not create user:", errText);
-    throw new Error("Could not create user in database");
-  }
-
-  const data = await response.json();
-  const created = data && data[0];
-  if (!created) {
-    throw new Error("Failed to receive created user data");
-  }
-
-  const userStatus =
-    created.status || (created.role === "privileged" ? "privileged" : "user");
-  const userRoles = resolveUserRoles({ status: userStatus, role: created.role });
-
-  return {
-    ...created,
-    status: userStatus,
-    roles: userRoles,
-    role: created.role,
-  };
+  return payload.user;
 }
 
 export async function getUserPhones(userId) {
   const id = userId ?? getCookieUser()?.id;
   if (!id) return [];
-  const response = await fetch(
-    `${TABLE_URL}?select=phone&id=eq.${encodeURIComponent(id)}&limit=1`,
-    { headers },
-  );
-  if (!response.ok) return [];
-  const data = await response.json();
-  return parseUserPhones(data?.[0]?.phone);
+  try {
+    const res = await fetch(
+      `${restUrl("user")}?select=phone&id=eq.${encodeURIComponent(id)}&limit=1`,
+      { credentials: "same-origin" },
+    );
+    if (!res.ok) return [];
+    const rows = await res.json();
+    return parseUserPhones(rows?.[0]?.phone);
+  } catch {
+    return [];
+  }
 }
 
 export async function saveUserPhone(userId, newPhone) {
@@ -743,17 +635,19 @@ export async function saveUserPhone(userId, newPhone) {
     return current;
   }
   const updated = [...current, cleanPhone];
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(id)}`,
+  const res = await fetch(
+    `${restUrl("user")}?id=eq.${encodeURIComponent(id)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ phone: updated }),
     },
   );
-  if (!response.ok) {
+  if (!res.ok) {
     throw new Error("Could not save phone to profile");
   }
+  invalidateProfileCache();
   return updated;
 }
 
@@ -765,33 +659,39 @@ export async function deleteUserPhone(userId, phoneToDelete) {
   const updated = current.filter(
     (p) => p.replace(/[^\d+]/g, "") !== normDelete,
   );
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(id)}`,
+  const res = await fetch(
+    `${restUrl("user")}?id=eq.${encodeURIComponent(id)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ phone: updated }),
     },
   );
-  if (!response.ok) {
+  if (!res.ok) {
     throw new Error("Could not delete phone");
   }
+  invalidateProfileCache();
   return updated;
 }
 
 export async function getUserAddresses(userId) {
   const id = userId ?? getCookieUser()?.id;
   if (!id) return [];
-  const response = await fetch(
-    `${TABLE_URL}?select=adresses&id=eq.${encodeURIComponent(id)}&limit=1`,
-    { headers },
-  );
-  if (!response.ok) return [];
-  const data = await response.json();
-  const raw = data?.[0]?.adresses;
-  if (Array.isArray(raw)) return raw;
-  if (raw && typeof raw === "object") return [raw];
-  return [];
+  try {
+    const res = await fetch(
+      `${restUrl("user")}?select=adresses&id=eq.${encodeURIComponent(id)}&limit=1`,
+      { credentials: "same-origin" },
+    );
+    if (!res.ok) return [];
+    const rows = await res.json();
+    const raw = rows?.[0]?.adresses;
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === "object") return [raw];
+    return [];
+  } catch {
+    return [];
+  }
 }
 
 export async function saveUserAddress(userId, newAddress) {
@@ -810,17 +710,19 @@ export async function saveUserAddress(userId, newAddress) {
     savedAt: new Date().toISOString(),
   };
   const updated = [...current, addressToSave];
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(id)}`,
+  const res = await fetch(
+    `${restUrl("user")}?id=eq.${encodeURIComponent(id)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ adresses: updated }),
     },
   );
-  if (!response.ok) {
+  if (!res.ok) {
     throw new Error("Could not save address to profile");
   }
+  invalidateProfileCache();
   return addressToSave;
 }
 
@@ -829,16 +731,18 @@ export async function deleteUserAddress(userId, addressId) {
   if (!id) throw new Error("User ID is required");
   const current = await getUserAddresses(id);
   const updated = current.filter((addr) => addr.id !== addressId);
-  const response = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(id)}`,
+  const res = await fetch(
+    `${restUrl("user")}?id=eq.${encodeURIComponent(id)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ adresses: updated }),
     },
   );
-  if (!response.ok) {
+  if (!res.ok) {
     throw new Error("Could not delete address");
   }
+  invalidateProfileCache();
   return updated;
 }

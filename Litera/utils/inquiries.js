@@ -1,25 +1,17 @@
 import { getAllUsers, resolveUserRoles, isPrivileged } from "./auth.js";
+import { restUrl } from "./restBase.js";
+import { pruneExpiredMessages } from "./messageRetention.js";
 
-async function getEmailJs() {
-  const mod = await import("@emailjs/browser");
-  return mod.default || mod;
-}
+const TABLE_URL = restUrl("inquiries");
 
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
+const DEFAULT_ADMIN_FALLBACK = {
+  id: "litera_admin_default",
+  firstName: "Администратор",
+  lastName: "Litera",
+  email: "litera.eu@gmail.com",
+};
 
-const EMAILJS_SERVICE_ID =
-  import.meta.env.VITE_EMAILJS_SERVICE_ID || "default_service";
-const EMAILJS_TEMPLATE_ID =
-  import.meta.env.VITE_EMAILJS_TEMPLATE_ID || "template_tco32u6";
-const EMAILJS_PUBLIC_KEY =
-  import.meta.env.VITE_EMAILJS_PUBLIC_KEY || "mq7sRq7QGzp9XQUTh";
-
-function buildEmailJsParams({
+async function dispatchGuestEmailViaApi({
   to,
   userName = "Читатель",
   adminName = "Администратор Litera",
@@ -27,116 +19,31 @@ function buildEmailJsParams({
   text = "",
 }) {
   const cleanTo = String(to || "").trim().toLowerCase();
-  const cleanUser = String(userName || "Читатель").trim();
-  const cleanAdmin = String(adminName || "Администратор Litera").trim();
-  const cleanSubject = String(
-    subject || "Ответ от службы поддержки Litera",
-  ).trim();
-  const cleanText = String(text || "").trim();
-  const timeStr = new Date().toLocaleString("ru-RU");
-
-  return {
-    to_email: cleanTo,
-    email: cleanTo,
-    user_email: cleanTo,
-    recipient: cleanTo,
-    to: cleanTo,
-    to_name: cleanUser,
-    user_name: cleanUser,
-    name: cleanAdmin,
-    from_name: cleanAdmin,
-    admin_name: cleanAdmin,
-    sender_name: cleanAdmin,
-    subject: cleanSubject,
-    title: cleanSubject,
-    message: cleanText,
-    text: cleanText,
-    reply: cleanText,
-    content: cleanText,
-    time: timeStr,
-    reply_to: "litera.eu@gmail.com",
-  };
-}
-
-async function dispatchGuestEmailViaEmailJs({
-  to,
-  userName,
-  adminName,
-  subject,
-  text,
-}) {
-  const templateParams = buildEmailJsParams({
-    to,
-    userName,
-    adminName,
-    subject,
-    text,
-  });
-
-  // 1. Primary: send directly from browser via @emailjs/browser
-  if (typeof window !== "undefined") {
-    const emailjs = await getEmailJs();
-    const candidateServices = Array.from(
-      new Set([EMAILJS_SERVICE_ID, "default_service", "service_zzl5x89"]),
-    );
-    for (const serviceId of candidateServices) {
-      try {
-        const response = await emailjs.send(
-          serviceId,
-          EMAILJS_TEMPLATE_ID,
-          templateParams,
-          { publicKey: EMAILJS_PUBLIC_KEY },
-        );
-        return {
-          success: true,
-          result: {
-            success: true,
-            provider: "emailjs",
-            status: response?.status || 200,
-            recipient: templateParams.to_email,
-          },
-        };
-      } catch (browserErr) {
-        console.warn(
-          `[EmailJS Browser] Service ${serviceId} attempt failed:`,
-          browserErr?.text || browserErr?.message || browserErr,
-        );
-      }
-    }
-  }
-
-  // 2. Fallback: send via server endpoint (/api/send-inquiry-email)
-  const mailRes = await fetch("/api/send-inquiry-email", {
+  const mailRes = await fetch("/api/email/send", {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      to,
-      userName,
-      subject,
-      text,
-      adminName,
+      to: cleanTo,
+      template: "inquiry_reply",
+      data: {
+        userName: String(userName || "Читатель").trim(),
+        adminName: String(adminName || "Администратор Litera").trim(),
+        subject: String(subject || "Ответ от службы поддержки Litera").trim(),
+        text: String(text || "").trim(),
+        language: "ru",
+      },
     }),
   });
+  const json = await mailRes.json().catch(() => ({}));
   if (mailRes.ok) {
-    return await mailRes.json();
+    return json;
   }
-  const errJson = await mailRes.json().catch(() => ({}));
   return {
-    error: errJson.message || errJson.error || "Email delivery failed",
+    error: json?.message || json?.error || "Email delivery failed",
   };
 }
 
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/inquiries`;
-const headers = {
-  apikey: SUPABASE_KEY,
-  Authorization: `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json",
-};
-
-/**
- * Fetch all available admins for load balancing.
- * Finds all users with the 'admin' role. If none have 'admin', falls back to any privileged user.
- */
 export async function getCandidateAdmins() {
   const allUsers = await getAllUsers();
   const admins = allUsers.filter((u) => resolveUserRoles(u).includes("admin"));
@@ -145,225 +52,175 @@ export async function getCandidateAdmins() {
     return admins;
   }
 
-  // Fallback to any privileged user if no explicit admin role exists yet
   const privileged = allUsers.filter((u) => isPrivileged(u));
   if (privileged.length > 0) {
     return privileged;
   }
 
-  // Fallback placeholder if no users exist
-  return [
-    {
-      id: "litera_admin_default",
-      firstName: "Администратор",
-      lastName: "Litera",
-      email: "support@litera.md",
-    },
-  ];
+  return [{ ...DEFAULT_ADMIN_FALLBACK }];
 }
 
-/**
- * Assigns an admin to an inquiry using load-balancing (least inquiries assigned).
- */
-export async function assignAdminForNewInquiry() {
+export function selectBalancedAdmin(
+  admins,
+  inquiries = [],
+  { excludeUserId = null } = {},
+) {
+  if (!Array.isArray(admins) || admins.length === 0) {
+    return { ...DEFAULT_ADMIN_FALLBACK };
+  }
+
+  let pool = admins.filter((a) => a && a.id);
+  if (pool.length === 0) {
+    return { ...DEFAULT_ADMIN_FALLBACK };
+  }
+
+  if (excludeUserId && pool.length > 1) {
+    const filtered = pool.filter((a) => a.id !== excludeUserId);
+    if (filtered.length > 0) pool = filtered;
+  }
+
+  if (pool.length === 1) return pool[0];
+
+  const stats = new Map();
+  for (const admin of pool) {
+    stats.set(admin.id, { count: 0, lastAssignedAt: "" });
+  }
+
+  if (Array.isArray(inquiries)) {
+    for (const inq of inquiries) {
+      const info = inq?.interlocutors_info;
+      const aid = info?.adminId;
+      if (!aid || !stats.has(aid)) continue;
+
+      const entry = stats.get(aid);
+      entry.count += 1;
+      const ts = String(info?.assignedAt || inq?.created_at || "");
+      if (ts && (!entry.lastAssignedAt || ts > entry.lastAssignedAt)) {
+        entry.lastAssignedAt = ts;
+      }
+    }
+  }
+
+  const sorted = [...pool].sort((a, b) => {
+    const sa = stats.get(a.id);
+    const sb = stats.get(b.id);
+    if (sa.count !== sb.count) return sa.count - sb.count;
+    if (sa.lastAssignedAt !== sb.lastAssignedAt) {
+      if (!sa.lastAssignedAt) return -1;
+      if (!sb.lastAssignedAt) return 1;
+      return sa.lastAssignedAt.localeCompare(sb.lastAssignedAt);
+    }
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  return sorted[0];
+}
+
+export async function assignAdminForNewInquiry({ excludeUserId = null } = {}) {
   try {
     const admins = await getCandidateAdmins();
-    if (!admins || admins.length === 0) {
-      return {
-        id: "litera_admin_default",
-        firstName: "Администратор",
-        lastName: "Litera",
-        email: "support@litera.md",
-      };
-    }
-    if (admins.length === 1) {
-      return admins[0];
-    }
+    if (!admins || admins.length === 0) return { ...DEFAULT_ADMIN_FALLBACK };
+    if (admins.length === 1) return admins[0];
 
-    // Query all inquiries to count distribution
-    const res = await fetch(`${TABLE_URL}?select=interlocutors_info`, { headers });
+    const res = await fetch(
+      `${TABLE_URL}?select=interlocutors_info,created_at`,
+      { credentials: "same-origin" },
+    );
     if (res.ok) {
       const list = await res.json();
-      const counts = {};
-      admins.forEach((a) => {
-        counts[a.id] = 0;
+      return selectBalancedAdmin(admins, Array.isArray(list) ? list : [], {
+        excludeUserId,
       });
-
-      if (Array.isArray(list)) {
-        list.forEach((inq) => {
-          const aid = inq.interlocutors_info?.adminId;
-          if (aid && counts[aid] !== undefined) {
-            counts[aid] += 1;
-          }
-        });
-      }
-
-      // Pick admin with lowest count
-      let selectedAdmin = admins[0];
-      let minCount = counts[selectedAdmin.id] ?? 0;
-
-      for (const admin of admins) {
-        const count = counts[admin.id] ?? 0;
-        if (count < minCount) {
-          minCount = count;
-          selectedAdmin = admin;
-        }
-      }
-
-      return selectedAdmin;
     }
-    return admins[0];
+    return selectBalancedAdmin(admins, [], { excludeUserId });
   } catch (err) {
     console.warn("Error calculating admin load balance:", err);
-    return {
-      id: "litera_admin_default",
-      firstName: "Администратор",
-      lastName: "Litera",
-      email: "support@litera.md",
-    };
+    return { ...DEFAULT_ADMIN_FALLBACK };
   }
 }
 
-/**
- * Fetch a single inquiry by its ID.
- */
-export async function fetchInquiryById(inquiryId) {
-  if (!inquiryId) return null;
-  const res = await fetch(
-    `${TABLE_URL}?id=eq.${encodeURIComponent(inquiryId)}&limit=1`,
-    { headers }
-  );
-  if (!res.ok) return null;
-  const data = await res.json();
-  return data?.[0] || null;
+export function sanitizeInquiryRetention(inquiry) {
+  if (!inquiry || !Array.isArray(inquiry.chat)) return inquiry;
+  const { messages } = pruneExpiredMessages(inquiry.chat);
+  return { ...inquiry, chat: messages };
 }
 
-/**
- * Fetch existing inquiry for a registered user or a guest email.
- */
-export async function fetchUserInquiry({ userId = null, userEmail = null }) {
+export async function fetchInquiryById(inquiryId) {
+  if (!inquiryId) return null;
   try {
-    if (userId) {
-      const url = `${TABLE_URL}?select=*&interlocutors_info->>userId=eq.${encodeURIComponent(userId)}&order=created_at.desc&limit=1`;
-      const res = await fetch(url, { headers });
-      if (res.ok) {
-        const list = await res.json();
-        if (Array.isArray(list) && list.length > 0) {
-          return list[0];
-        }
-      }
+    const supRes = await fetch(
+      `/api/support/inquiry?id=${encodeURIComponent(inquiryId)}`,
+      { credentials: "same-origin" },
+    );
+    if (supRes.ok) {
+      const supJson = await supRes.json().catch(() => null);
+      if (supJson?.inquiry) return sanitizeInquiryRetention(supJson.inquiry);
     }
+  } catch {
+    // fallback for admins below
+  }
 
-    if (userEmail) {
-      const cleanEmail = userEmail.trim().toLowerCase();
-      const url = `${TABLE_URL}?select=*&interlocutors_info->>userEmail=eq.${encodeURIComponent(cleanEmail)}&order=created_at.desc&limit=1`;
-      const res = await fetch(url, { headers });
-      if (res.ok) {
-        const list = await res.json();
-        if (Array.isArray(list) && list.length > 0) {
-          return list[0];
-        }
-      }
-    }
-
+  try {
+    const res = await fetch(
+      `${TABLE_URL}?select=id,created_at,interlocutors_info,chat,notifications_admin,notifications_user&id=eq.${encodeURIComponent(inquiryId)}&limit=1`,
+      { credentials: "same-origin" },
+    );
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return rows?.[0] ? sanitizeInquiryRetention(rows[0]) : null;
+  } catch {
     return null;
+  }
+}
+
+export async function fetchUserInquiry() {
+  try {
+    const supRes = await fetch("/api/support/inquiry", {
+      credentials: "same-origin",
+    });
+    if (!supRes.ok) return null;
+    const supJson = await supRes.json().catch(() => null);
+    return supJson?.inquiry ? sanitizeInquiryRetention(supJson.inquiry) : null;
   } catch (err) {
     console.warn("Error fetching user inquiry:", err);
     return null;
   }
 }
 
-/**
- * Get or create an inquiry for the user / guest.
- */
-export async function getOrCreateInquiry({ user = null, guestEmail = null, guestName = "Гость" }) {
-  const userId = user?.id || null;
-  let userEmail = (user?.email || guestEmail || "").trim().toLowerCase();
-  let userName = user
-    ? `${user.firstName || ""} ${user.lastName || ""}`.trim() || user.email || "Пользователь"
+export async function getOrCreateInquiry({
+  user = null,
+  guestEmail = null,
+  guestName = "Гость",
+}) {
+  const cleanGuestEmail = (user?.email || guestEmail || "")
+    .trim()
+    .toLowerCase();
+  const cleanGuestName = user
+    ? `${user.firstName || ""} ${user.lastName || ""}`.trim() ||
+      user.email ||
+      "Пользователь"
     : guestName;
 
-  // If user is registered but email was not provided in cookie, look up in database
-  if (userId && (!userEmail || !userName || userName === "Пользователь")) {
-    try {
-      const uRes = await fetch(
-        `${SUPABASE_URL}/rest/v1/user?id=eq.${encodeURIComponent(userId)}&limit=1`,
-        { headers }
-      );
-      if (uRes.ok) {
-        const uList = await uRes.json();
-        const found = uList?.[0];
-        if (found) {
-          if (!userEmail && found.email) {
-            userEmail = found.email.trim().toLowerCase();
-          }
-          if (!userName || userName === "Пользователь") {
-            userName = `${found.firstName || ""} ${found.lastName || ""}`.trim() || found.email || "Пользователь";
-          }
-        }
-      }
-    } catch (dbErr) {
-      console.warn("Could not query user table for inquiry details:", dbErr);
-    }
-  }
-
-  // Fallback email for registered users so lack of email in cookie never blocks messaging
-  if (userId && !userEmail) {
-    userEmail = `user_${userId.slice(0, 8)}@litera.customer`;
-  }
-
-  const isGuest = !userId;
-
-  if (isGuest && !userEmail) {
+  if (!user?.id && !cleanGuestEmail) {
     throw new Error("Пожалуйста, укажите ваш email для связи с администратором");
   }
 
-  // Check if inquiry already exists
-  const existing = await fetchUserInquiry({ userId, userEmail });
-  if (existing) {
-    return existing;
-  }
-
-  // Load-balance and pick an admin
-  const assignedAdmin = await assignAdminForNewInquiry();
-  const adminName =
-    `${assignedAdmin.firstName || ""} ${assignedAdmin.lastName || ""}`.trim() ||
-    assignedAdmin.email ||
-    "Администратор";
-
-  const newInquiryPayload = {
-    interlocutors_info: {
-      userId,
-      userEmail,
-      userName: userName || "Пользователь",
-      isGuest,
-      adminId: assignedAdmin.id,
-      adminName,
-      adminEmail: assignedAdmin.email || "",
-    },
-    chat: [],
-    notifications_admin: 0,
-    notifications_user: 0,
-  };
-
-  const createRes = await fetch(TABLE_URL, {
+  const supRes = await fetch("/api/support/inquiry", {
     method: "POST",
-    headers: { ...headers, Prefer: "return=representation" },
-    body: JSON.stringify(newInquiryPayload),
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      guestEmail: cleanGuestEmail,
+      guestName: cleanGuestName,
+    }),
   });
-
-  if (!createRes.ok) {
-    const err = await createRes.json().catch(() => null);
-    throw new Error(err?.message || "Failed to create inquiry");
+  const supJson = await supRes.json().catch(() => null);
+  if (!supRes.ok || !supJson?.inquiry) {
+    throw new Error(supJson?.error || "Failed to create inquiry");
   }
-
-  const created = await createRes.json();
-  return created?.[0] || null;
+  return sanitizeInquiryRetention(supJson.inquiry);
 }
 
-/**
- * Pre-filter user inquiry message with AI before delivering to administrator.
- */
 export async function filterInquiryMessage({ text, language = "ru" }) {
   if (!text || !text.trim()) {
     return {
@@ -378,6 +235,7 @@ export async function filterInquiryMessage({ text, language = "ru" }) {
   try {
     const res = await fetch("/api/filter-inquiry-message", {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: text.trim(), language }),
     });
@@ -392,15 +250,12 @@ export async function filterInquiryMessage({ text, language = "ru" }) {
   return { allowed: true };
 }
 
-/**
- * Send a message within an inquiry.
- * If sender === 'admin' and the recipient is a guest, sends an email notification.
- */
 export async function sendInquiryMessage({
   inquiryId,
   text,
-  sender = "user", // "user" | "admin"
+  sender = "user",
   senderUser = null,
+  language = "ru",
 }) {
   if (!inquiryId || !text?.trim()) {
     throw new Error("Не указан ID диалога или текст сообщения");
@@ -408,19 +263,33 @@ export async function sendInquiryMessage({
 
   const cleanText = text.trim();
 
-  // If message is from user to admin, filter via AI
   if (sender === "user") {
-    const check = await filterInquiryMessage({ text: cleanText });
-    if (!check.allowed) {
+    const supRes = await fetch("/api/support/inquiry/message", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        inquiryId,
+        text: cleanText,
+        language,
+      }),
+    });
+    const supJson = await supRes.json().catch(() => null);
+    if (!supRes.ok || !supJson?.inquiry) {
       throw new Error(
-        check.reason ||
-          "Сообщение отклонено: администратор принимает сообщения только по вопросам книг, работы магазина или сотрудничества."
+        supJson?.error ||
+          "Сообщение отклонено: администратор принимает сообщения только по вопросам книг, работы магазина или сотрудничества.",
       );
     }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("litera-inquiries-updated"));
+    }
+    return { ...sanitizeInquiryRetention(supJson.inquiry), emailResult: null };
   }
+
+  // Admin message flow via privileged REST endpoint
   let inquiry = await fetchInquiryById(inquiryId);
   if (!inquiry) {
-    // Retry once in case of network latency
     await new Promise((r) => setTimeout(r, 400));
     inquiry = await fetchInquiryById(inquiryId);
   }
@@ -431,7 +300,6 @@ export async function sendInquiryMessage({
 
   const info = inquiry.interlocutors_info || {};
   if (
-    sender === "admin" &&
     info.adminId &&
     senderUser?.id &&
     info.adminId !== senderUser.id
@@ -440,59 +308,56 @@ export async function sendInquiryMessage({
       "Доступ запрещён: этот диалог закреплён за другим ответственным администратором.",
     );
   }
-  const isGuest = Boolean(info.isGuest);
-  const currentChat = Array.isArray(inquiry.chat) ? inquiry.chat : [];
 
-  const messageId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const senderName =
-    sender === "admin"
-      ? senderUser
-        ? `${senderUser.firstName || ""} ${senderUser.lastName || ""}`.trim() || senderUser.email
-        : info.adminName || "Администратор"
-      : senderUser
-        ? `${senderUser.firstName || ""} ${senderUser.lastName || ""}`.trim() || senderUser.email
-        : info.userName || "Пользователь";
+  const isGuest = Boolean(info.isGuest);
+  const currentChat = pruneExpiredMessages(
+    Array.isArray(inquiry.chat) ? inquiry.chat : [],
+  ).messages;
+
+  const senderName = senderUser
+    ? `${senderUser.firstName || ""} ${senderUser.lastName || ""}`.trim() ||
+      senderUser.email
+    : info.adminName || "Администратор";
 
   const newMsg = {
-    id: messageId,
-    sender,
+    id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    sender: "admin",
     senderId: senderUser?.id || null,
     senderName,
     text: cleanText,
     timestamp: new Date().toISOString(),
-    deliveredViaEmail: sender === "admin" && isGuest,
+    deliveredViaEmail: isGuest,
   };
 
   const updatedChat = [...currentChat, newMsg];
   const updatePayload = {
     chat: updatedChat,
+    notifications_user: (inquiry.notifications_user || 0) + 1,
   };
-
-  if (sender === "user") {
-    updatePayload.notifications_admin = (inquiry.notifications_admin || 0) + 1;
-  } else {
-    updatePayload.notifications_user = (inquiry.notifications_user || 0) + 1;
-  }
 
   const patchRes = await fetch(
     `${TABLE_URL}?id=eq.${encodeURIComponent(inquiryId)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
       body: JSON.stringify(updatePayload),
-    }
+    },
   );
-
   if (!patchRes.ok) {
     const errData = await patchRes.json().catch(() => null);
-    throw new Error(errData?.message || "Не удалось отправить сообщение на сервер");
+    throw new Error(errData?.error || "Не удалось отправить сообщение на сервер");
   }
+  const patched = await patchRes.json().catch(() => null);
+  const updatedRow = Array.isArray(patched) ? patched[0] : null;
 
-  // If sender is admin and user is guest, automatically send an email via EmailJS
   let emailDeliveryResult = null;
-  if (sender === "admin" && isGuest && info.userEmail) {
+  if (isGuest && info.userEmail) {
     try {
-      emailDeliveryResult = await dispatchGuestEmailViaEmailJs({
+      emailDeliveryResult = await dispatchGuestEmailViaApi({
         to: info.userEmail,
         userName: info.userName || "Уважаемый гость",
         adminName: senderName,
@@ -509,18 +374,13 @@ export async function sendInquiryMessage({
     window.dispatchEvent(new CustomEvent("litera-inquiries-updated"));
   }
 
-  const updatedRow = await patchRes.json().catch(() => null);
-  const resultObj = updatedRow?.[0] || { ...inquiry, ...updatePayload };
+  const resultObj = updatedRow || { ...inquiry, ...updatePayload };
   return {
     ...resultObj,
     emailResult: emailDeliveryResult,
   };
 }
 
-/**
- * Transfer an inquiry/client to another administrator.
- * Records the transfer in interlocutors_info.transferHistory and adds a system message to the chat.
- */
 export async function transferInquiryAdmin({
   inquiryId,
   toAdminId,
@@ -533,7 +393,7 @@ export async function transferInquiryAdmin({
     throw new Error("Не указан ID диалога или администратора");
   }
 
-  let inquiry = await fetchInquiryById(inquiryId);
+  const inquiry = await fetchInquiryById(inquiryId);
   if (!inquiry) {
     throw new Error("Диалог не найден");
   }
@@ -542,7 +402,8 @@ export async function transferInquiryAdmin({
   const fromAdminId = fromAdminUser?.id || info.adminId || "admin";
   const fromAdminName =
     (fromAdminUser
-      ? `${fromAdminUser.firstName || ""} ${fromAdminUser.lastName || ""}`.trim() || fromAdminUser.email
+      ? `${fromAdminUser.firstName || ""} ${fromAdminUser.lastName || ""}`.trim() ||
+        fromAdminUser.email
       : null) ||
     info.adminName ||
     "Администратор";
@@ -562,14 +423,12 @@ export async function transferInquiryAdmin({
   const currentHistory = Array.isArray(info.transferHistory)
     ? info.transferHistory
     : [];
-  const updatedHistory = [...currentHistory, transferEntry];
-
   const updatedInfo = {
     ...info,
     adminId: toAdminId,
     adminName: toAdminName || "Администратор",
     adminEmail: toAdminEmail || info.adminEmail || "",
-    transferHistory: updatedHistory,
+    transferHistory: [...currentHistory, transferEntry],
   };
 
   const cleanReason = (reason || "").trim();
@@ -578,58 +437,55 @@ export async function transferInquiryAdmin({
     : `Диалог передан: ${fromAdminName} → ${toAdminName}`;
 
   const currentChat = Array.isArray(inquiry.chat) ? inquiry.chat : [];
-  const systemMsg = {
-    id: `sys_tr_${Date.now()}`,
-    sender: "system",
-    text: systemText,
-    timestamp: transferTimestamp,
-  };
-
-  const updatedChat = [...currentChat, systemMsg];
+  const updatedChat = [
+    ...currentChat,
+    {
+      id: `sys_tr_${Date.now()}`,
+      sender: "system",
+      text: systemText,
+      timestamp: transferTimestamp,
+    },
+  ];
 
   const patchRes = await fetch(
     `${TABLE_URL}?id=eq.${encodeURIComponent(inquiryId)}`,
     {
       method: "PATCH",
-      headers: { ...headers, Prefer: "return=representation" },
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
       body: JSON.stringify({
         interlocutors_info: updatedInfo,
         chat: updatedChat,
         notifications_admin: (inquiry.notifications_admin || 0) + 1,
         notifications_user: (inquiry.notifications_user || 0) + 1,
       }),
-    }
+    },
   );
-
   if (!patchRes.ok) {
-    const err = await patchRes.json().catch(() => null);
-    throw new Error(err?.message || "Не удалось сохранить передачу диалога");
+    throw new Error("Не удалось сохранить передачу диалога");
   }
+  const patched = await patchRes.json().catch(() => null);
+  const updatedRow = Array.isArray(patched) ? patched[0] : null;
 
-  // Notify guest user via email if guest has provided email address
   if (info.isGuest && info.userEmail) {
-    try {
-      dispatchGuestEmailViaEmailJs({
-        to: info.userEmail,
-        userName: info.userName || "Уважаемый гость",
-        adminName: toAdminName || "Администратор",
-        subject: "Ответ от службы поддержки Litera",
-        text: `Ваше обращение в службу поддержки передано специалисту: ${toAdminName}.${cleanReason ? ` Причина: ${cleanReason}` : ""}`,
-      }).catch((mErr) =>
-        console.warn("Failed to notify guest about transfer via email:", mErr),
-      );
-    } catch {
-      // Non-blocking
-    }
+    dispatchGuestEmailViaApi({
+      to: info.userEmail,
+      userName: info.userName || "Уважаемый гость",
+      adminName: toAdminName || "Администратор",
+      subject: "Ответ от службы поддержки Litera",
+      text: `Ваше обращение в службу поддержки передано специалисту: ${toAdminName}.${cleanReason ? ` Причина: ${cleanReason}` : ""}`,
+    }).catch(() => {});
   }
 
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("litera-inquiries-updated"));
   }
 
-  const updatedRow = await patchRes.json().catch(() => null);
   return (
-    updatedRow?.[0] || {
+    updatedRow || {
       ...inquiry,
       interlocutors_info: updatedInfo,
       chat: updatedChat,
@@ -637,16 +493,14 @@ export async function transferInquiryAdmin({
   );
 }
 
-/**
- * Mark messages as read by the user (clears notifications_user).
- */
 export async function markInquiryReadByUser(inquiryId) {
   if (!inquiryId) return;
   try {
-    await fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(inquiryId)}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({ notifications_user: 0 }),
+    await fetch("/api/support/inquiry/read", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ inquiryId }),
     });
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("litera-inquiries-updated"));
@@ -656,15 +510,13 @@ export async function markInquiryReadByUser(inquiryId) {
   }
 }
 
-/**
- * Mark messages as read by the admin (clears notifications_admin).
- */
 export async function markInquiryReadByAdmin(inquiryId) {
   if (!inquiryId) return;
   try {
     await fetch(`${TABLE_URL}?id=eq.${encodeURIComponent(inquiryId)}`, {
       method: "PATCH",
-      headers,
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ notifications_admin: 0 }),
     });
     if (typeof window !== "undefined") {
@@ -675,18 +527,19 @@ export async function markInquiryReadByAdmin(inquiryId) {
   }
 }
 
-/**
- * Fetch inquiries assigned strictly to the responsible administrator (adminId).
- */
 export async function fetchAllInquiries(adminId = null) {
   if (!adminId) return [];
   try {
-    const url = `${TABLE_URL}?select=*&interlocutors_info->>adminId=eq.${encodeURIComponent(adminId)}&order=created_at.desc`;
-    const res = await fetch(url, { headers });
+    const res = await fetch(
+      `${TABLE_URL}?select=id,created_at,interlocutors_info,chat,notifications_admin,notifications_user&order=created_at.desc`,
+      { credentials: "same-origin" },
+    );
     if (!res.ok) return [];
-    const data = (await res.json()) || [];
-    return Array.isArray(data)
-      ? data.filter((i) => i.interlocutors_info?.adminId === adminId)
+    const list = await res.json();
+    return Array.isArray(list)
+      ? list
+          .filter((i) => i.interlocutors_info?.adminId === adminId)
+          .map((i) => sanitizeInquiryRetention(i))
       : [];
   } catch (err) {
     console.warn("Error fetching admin inquiries:", err);
@@ -694,15 +547,12 @@ export async function fetchAllInquiries(adminId = null) {
   }
 }
 
-/**
- * Fetch total unread notifications count strictly for the responsible administrator (adminId).
- */
 export async function fetchAdminUnreadCount(adminId = null) {
   if (!adminId) return 0;
   try {
     const res = await fetch(
-      `${TABLE_URL}?select=notifications_admin,interlocutors_info&interlocutors_info->>adminId=eq.${encodeURIComponent(adminId)}`,
-      { headers },
+      `${TABLE_URL}?select=notifications_admin,interlocutors_info`,
+      { credentials: "same-origin" },
     );
     if (!res.ok) return 0;
     const list = await res.json();

@@ -1,30 +1,20 @@
 import { hasValidImageUrl } from "./enhancedImageUrl.js";
-
-const env =
-  (typeof import.meta !== "undefined" && import.meta.env) ||
-  globalThis.process?.env ||
-  {};
-
-const SUPABASE_URL =
-  env.VITE_SUPABASE_URL ||
-  env.SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-
-const SUPABASE_KEY =
-  env.VITE_SUPABASE_ANON_KEY ||
-  env.SUPABASE_SECRET_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/books`;
-const HOME_PAGE_TABLE_URL = `${SUPABASE_URL}/rest/v1/books_on_home_page`;
+import { nhostGraphQL } from "./nhostClient.js";
+import { restUrl } from "./restBase.js";
 
 export const ALLOWED_HOMEPAGE_PUBLISHERS = [
-  { key: "alpina", name: "Альпина", pattern: /альпин/i, query: "publisher=ilike.*Альпин*" },
-  { key: "ast", name: "АСТ", pattern: /(?:^|[^а-яёa-z0-9])аст(?:[^а-яёa-z0-9]|$)|издательство\s*аст/i, query: "publisher=ilike.*АСТ*" },
-  { key: "eksmo", name: "Эксмо", pattern: /эксмо/i, query: "publisher=ilike.*Эксмо*" },
-  { key: "mif", name: "МИФ", pattern: /(?:^|[^а-яёa-z0-9])миф(?:[^а-яёa-z0-9]|$)|манн[,\s]+иванов/i, query: "publisher=ilike.*МИФ*" },
-  { key: "popuri", name: "Попурри", pattern: /попурри/i, query: "publisher=ilike.*Попурри*" },
+  { key: "alpina", name: "Альпина", pattern: /альпин/i, ilikePattern: "%Альпин%" },
+  { key: "ast", name: "АСТ", pattern: /(?:^|[^а-яёa-z0-9])аст(?:[^а-яёa-z0-9]|$)|издательство\s*аст/i, ilikePattern: "%АСТ%" },
+  { key: "eksmo", name: "Эксмо", pattern: /эксмо/i, ilikePattern: "%Эксмо%" },
+  { key: "mif", name: "МИФ", pattern: /(?:^|[^а-яёa-z0-9])миф(?:[^а-яёa-z0-9]|$)|манн[,\s]+иванов/i, ilikePattern: "%МИФ%" },
+  { key: "popuri", name: "Попурри", pattern: /попурри/i, ilikePattern: "%Попурри%" },
 ];
+
+export const HOMEPAGE_EXCLUDED_TITLE_RE =
+  /(?:адвент|хочу\s+в\s+школу|раскраск|пропис|наклейк|рабоч[а-я]*\s+тетрад|\bтетрадь\b|тренаж[её]р|шпаргалк|решебник|\bегэ\b|\bогэ\b|обучающ[а-я]*\s+плакат|для\s+малышей|воспитани[а-я]*\s+ребенк|родител[яей]|блокнот|скетчбук|ежедневник|календар|карточк|пазл|поделк)/iu;
+
+export const HOMEPAGE_LOW_QUALITY_IMAGE_RE =
+  /(?:imagecache\/w1\d\d|w182-h300|\/w1[0-9]{2}\b)/i;
 
 export const DEFAULT_HOMEPAGE_BOOKS = [
   {
@@ -84,6 +74,16 @@ export const DEFAULT_HOMEPAGE_BOOKS = [
   },
 ];
 
+export const CURATED_HOMEPAGE_BOOK_IDS = DEFAULT_HOMEPAGE_BOOKS.map((b) => b.id);
+
+export function isSuitableHomepageBook(book) {
+  if (!book || !book.image || !hasValidImageUrl(book.image)) return false;
+  if (HOMEPAGE_LOW_QUALITY_IMAGE_RE.test(book.image)) return false;
+  const title = String(book.title || book.name || "").trim();
+  if (!title || HOMEPAGE_EXCLUDED_TITLE_RE.test(title)) return false;
+  return true;
+}
+
 export function getPublisherCategory(publisherName, bookTitle = "") {
   const str = `${publisherName || ""} ${bookTitle || ""}`.toLowerCase();
   for (const pub of ALLOWED_HOMEPAGE_PUBLISHERS) {
@@ -92,6 +92,37 @@ export function getPublisherCategory(publisherName, bookTitle = "") {
     }
   }
   return null;
+}
+
+export function formatDbBookForHomepage(row, publisherName) {
+  const cat = publisherName || getPublisherCategory(row.publisher, row.name);
+  return {
+    id: row.id,
+    title: row.name,
+    url: `/book/${row.id}`,
+    image: row.image,
+    price: Number(row.price) || 5.99,
+    currency: "EUR",
+    publisher: cat || row.publisher || "",
+    author: row.info?.author || "",
+    store: cat || row.publisher || "",
+  };
+}
+
+export function selectCuratedHomepageBooks(dbBooks = []) {
+  const byId = new Map(dbBooks.map((b) => [Number(b.id), b]));
+  const selected = [];
+
+  for (const def of DEFAULT_HOMEPAGE_BOOKS) {
+    const dbMatch = byId.get(Number(def.id));
+    if (dbMatch && isSuitableHomepageBook(dbMatch)) {
+      selected.push(formatDbBookForHomepage(dbMatch, def.publisher));
+    } else {
+      selected.push({ ...def });
+    }
+  }
+
+  return selected;
 }
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -111,42 +142,46 @@ export default async function getHomepageBooks() {
   if (inflight) return inflight;
 
   inflight = (async () => {
-    const headers = {
-      apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${SUPABASE_KEY}`,
-    };
-
     const seenPublishers = new Set();
     const selected = [];
 
     try {
       // 1. Fetch from books_on_home_page table
-      const response = await fetch(
-        `${HOME_PAGE_TABLE_URL}?select=books&limit=1`,
-        { headers }
-      );
-
-      if (response.ok) {
-        const rows = await response.json();
-        const list = rows?.[0]?.books;
-        if (Array.isArray(list)) {
-          for (const b of list) {
-            if (!b || !b.image || !hasValidImageUrl(b.image)) continue;
-            const cat = getPublisherCategory(b.publisher, b.title);
-            if (cat && !seenPublishers.has(cat)) {
-              seenPublishers.add(cat);
-              selected.push({
-                id: b.id,
-                title: b.title,
-                url: b.url || `/book/${b.id}`,
-                image: b.image,
-                price: Number(b.price) || 5.99,
-                currency: "EUR",
-                publisher: cat,
-                store: cat,
-                author: b.author || "",
-              });
+      let list = null;
+      if (typeof window !== "undefined") {
+        const res = await fetch(`${restUrl("books_on_home_page")}?select=books&limit=1`, {
+          credentials: "same-origin",
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const rows = await res.json();
+        list = Array.isArray(rows) ? rows?.[0]?.books : null;
+      } else {
+        const data = await nhostGraphQL(`
+          query GetHomepageBooks {
+            books_on_home_page(limit: 1) {
+              books
             }
+          }
+        `);
+        list = data?.books_on_home_page?.[0]?.books;
+      }
+      if (Array.isArray(list)) {
+        for (const b of list) {
+          if (!isSuitableHomepageBook(b)) continue;
+          const cat = getPublisherCategory(b.publisher, b.title);
+          if (cat && !seenPublishers.has(cat)) {
+            seenPublishers.add(cat);
+            selected.push({
+              id: b.id,
+              title: b.title,
+              url: b.url || `/book/${b.id}`,
+              image: b.image,
+              price: Number(b.price) || 5.99,
+              currency: "EUR",
+              publisher: cat,
+              store: cat,
+              author: b.author || "",
+            });
           }
         }
       }
@@ -154,42 +189,18 @@ export default async function getHomepageBooks() {
       console.warn("Could not load from books_on_home_page:", err);
     }
 
-    // 2. Fallback: ensure all 5 target publishers are represented
-    for (const pub of ALLOWED_HOMEPAGE_PUBLISHERS) {
-      if (!seenPublishers.has(pub.name)) {
-        try {
-          const res = await fetch(
-            `${TABLE_URL}?select=id,name,price,publisher,image,info&image=not.is.null&${pub.query}&limit=10`,
-            { headers }
-          );
-          if (res.ok) {
-            const rows = await res.json();
-            const valid = (rows || []).find((b) => b && b.image && hasValidImageUrl(b.image));
-            if (valid) {
-              seenPublishers.add(pub.name);
-              selected.push({
-                id: valid.id,
-                title: valid.name,
-                url: `/book/${valid.id}`,
-                image: valid.image,
-                price: Number(valid.price) || 5.99,
-                currency: "EUR",
-                publisher: pub.name,
-                store: pub.name,
-                author: valid.info?.author || "",
-              });
-            }
-          }
-        } catch (err) {
-          console.warn(`Could not fallback load book for ${pub.name}:`, err);
-        }
+    // 2. Fill any missing target publishers from the curated high-res bestsellers first
+    for (const def of DEFAULT_HOMEPAGE_BOOKS) {
+      if (!seenPublishers.has(def.publisher)) {
+        seenPublishers.add(def.publisher);
+        selected.push({ ...def });
       }
     }
 
     // 3. Strictly sort according to target publisher sequence (Альпина, АСТ, Эксмо, МИФ, Попурри)
     const publisherOrder = ALLOWED_HOMEPAGE_PUBLISHERS.map((p) => p.name);
     selected.sort(
-      (a, b) => publisherOrder.indexOf(a.publisher) - publisherOrder.indexOf(b.publisher)
+      (a, b) => publisherOrder.indexOf(a.publisher) - publisherOrder.indexOf(b.publisher),
     );
 
     const finalBooks = selected.slice(0, 5);

@@ -4,8 +4,43 @@ import {
   filterInquiryMessageWithAI,
   translateLiteraDialog,
 } from "./literaAssistantService.js";
-import { sendGuestInquiryEmail } from "./emailService.js";
+import { sendEmailJsEmail } from "./emailJsService.js";
+import { handleEmailSendRoute, handleEmailTestRoute } from "./emailRoutes.js";
+import { handleRestProxy, hasuraGraphQL, resolveNhostConfig, computeWeakSha256Etag, matchesIfNoneMatch } from "./hasuraProxy.js";
+import {
+  authorizeRestRequest,
+  getVerifiedSession,
+  requirePrivilegedUser,
+} from "./authGuard.js";
+import { handleAuthRoute } from "./authRoutes.js";
+import { handleOrderRoute } from "./orderRoutes.js";
+import { handleSupportRoute } from "./supportRoutes.js";
+import { handleCatalogRoute } from "./catalogRoutes.js";
+import { isYandexDiskUrl, resolveYandexDiskImageUrl } from "./yandexDiskImage.js";
+import { enrichBookDescription } from "./bookDescriptionService.js";
+import { isSameOriginRequest } from "./sameOrigin.js";
+import { isExternalAiDisabled, redactPiiForExternalAi } from "./piiRedaction.js";
+import { moderateReview } from "../utils/geminiModeration.js";
 import { executeCatalogActionById } from "./catalogActionsService.js";
+import { buildSearchBookPatterns } from "../utils/nhostClient.js";
+import { pruneExpiredMessages } from "../utils/messageRetention.js";
+import {
+  SITE_ORIGIN,
+  STATIC_ASSET_EXT_RE,
+  NOINDEX_ROUTE_RE,
+  KNOWN_SPA_ROUTE_RE,
+  ROBOTS_TXT_BODY,
+  LLMS_TXT_BODY,
+  applySecurityHeaders,
+  buildDynamicSitemapXml,
+  buildLlmsFullTxt,
+  buildCatalogJson,
+  fetchBookForSeo,
+  injectBookSeoIntoHtml,
+  injectCatalogSsrIntoHtml,
+  fetchPublicCatalogBooks,
+  fetchInitialAnnouncements,
+} from "./seoAndSecurity.js";
 
 const ACTIONS = {
   "update-book-picks": {
@@ -44,10 +79,6 @@ for (const key of Object.keys(ACTIONS)) {
     error: null,
   };
 }
-
-const AUTO_RUN_INTERVAL_MS = 6 * 60 * 60 * 1000;
-let lastAutoRunAt = 0;
-let autoRunInFlight = false;
 
 async function triggerSingleAction(actionId) {
   const action = ACTIONS[actionId];
@@ -110,35 +141,56 @@ async function triggerSingleAction(actionId) {
   }
 }
 
-async function runScheduledCatalogActions() {
-  if (autoRunInFlight) return;
-  autoRunInFlight = true;
-  lastAutoRunAt = Date.now();
+async function runScheduledCatalogActions(env) {
+  const now = new Date();
+  const isMonday = now.getUTCDay() === 1;
+  const isFirstOfMonth = now.getUTCDate() === 1;
+
+  const order = ["update-exchange-rate", "update-discounts"];
+  if (isMonday) {
+    order.push("update-new-books", "update-book-picks");
+  }
+  if (isFirstOfMonth) {
+    order.push("update-home-books");
+  }
+
+  for (const id of order) {
+    try {
+      await triggerSingleAction(id);
+    } catch (err) {
+      console.warn(`Auto action ${id} warning:`, err.message);
+    }
+  }
+
+  // 30-day inquiry chat retention cleanup (Postgres `json` column => `$chat: json!`)
+  const { graphqlUrl, adminSecret } = resolveNhostConfig(env);
+  if (!graphqlUrl || !adminSecret) return;
   try {
-    const now = new Date();
-    const isMonday = now.getUTCDay() === 1;
-    const isFirstOfMonth = now.getUTCDate() === 1;
-
-    // Daily at 03:00: Exchange Rate & Discounts
-    const order = ["update-exchange-rate", "update-discounts"];
-    // Weekly on Monday at 03:00: New Books & Book Picks
-    if (isMonday) {
-      order.push("update-new-books", "update-book-picks");
-    }
-    // Monthly on the 1st at 03:00: Homepage Books
-    if (isFirstOfMonth) {
-      order.push("update-home-books");
-    }
-
-    for (const id of order) {
-      try {
-        await triggerSingleAction(id);
-      } catch (err) {
-        console.warn(`Auto action ${id} warning:`, err.message);
+    const data = await hasuraGraphQL(
+      env,
+      `query PruneInquiries { inquiries { id chat } }`,
+    );
+    const rows = Array.isArray(data?.inquiries) ? data.inquiries : [];
+    const nowMs = Date.now();
+    for (const row of rows) {
+      if (!row?.id || !Array.isArray(row.chat) || row.chat.length === 0) {
+        continue;
       }
+      const { messages: pruned, removedCount } = pruneExpiredMessages(
+        row.chat,
+        { nowMs },
+      );
+      if (removedCount === 0) continue;
+      await hasuraGraphQL(
+        env,
+        `mutation UpdateInquiryChat($id: uuid!, $chat: json!) {
+          update_inquiries_by_pk(pk_columns: { id: $id }, _set: { chat: $chat }) { id }
+        }`,
+        { id: row.id, chat: pruned },
+      ).catch(() => {});
     }
-  } finally {
-    autoRunInFlight = false;
+  } catch (err) {
+    console.warn("Scheduled 30-day inquiry retention cleanup failed:", err.message);
   }
 }
 
@@ -163,21 +215,43 @@ function syncProcessEnv(env) {
   if (!target.GEMINI_API_KEY && target.VITE_GEMINI_API_KEY) {
     target.GEMINI_API_KEY = target.VITE_GEMINI_API_KEY;
   }
-  if (!target.SUPABASE_URL && target.VITE_SUPABASE_URL) {
-    target.SUPABASE_URL = target.VITE_SUPABASE_URL;
+  if (!target.NHOST_SUBDOMAIN && target.VITE_NHOST_SUBDOMAIN) {
+    target.NHOST_SUBDOMAIN = target.VITE_NHOST_SUBDOMAIN;
   }
-  if (!target.SUPABASE_SECRET_KEY && target.VITE_SUPABASE_ANON_KEY) {
-    target.SUPABASE_SECRET_KEY = target.VITE_SUPABASE_ANON_KEY;
+  if (!target.NHOST_REGION && target.VITE_NHOST_REGION) {
+    target.NHOST_REGION = target.VITE_NHOST_REGION;
+  }
+  if (!target.NHOST_GRAPHQL_URL && target.VITE_NHOST_GRAPHQL_URL) {
+    target.NHOST_GRAPHQL_URL = target.VITE_NHOST_GRAPHQL_URL;
   }
 }
 
-function jsonResponse(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-    },
-  });
+function getAllowedCorsOrigin(origin) {
+  const clean = String(origin || "").trim();
+  if (
+    clean === SITE_ORIGIN ||
+    /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(clean)
+  ) {
+    return clean;
+  }
+  return SITE_ORIGIN;
+}
+
+function makeJsonResponse(requestOrigin = SITE_ORIGIN) {
+  const allowedOrigin = getAllowedCorsOrigin(requestOrigin);
+  return function jsonResponse(body, status = 200, extraHeaders = {}) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Access-Control-Allow-Origin": allowedOrigin,
+        Vary: "Origin",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS, PATCH, DELETE",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, apikey",
+        ...extraHeaders,
+      },
+    });
+  };
 }
 
 function resolveHighResImageUrl(sourceUrl) {
@@ -193,69 +267,10 @@ function resolveHighResImageUrl(sourceUrl) {
   return target;
 }
 
-const yandexPreviewCache = new Map();
-
-function getWorkerWordStem(word) {
-  if (!word || word.length < 4) return word;
-  const stem = word.replace(
-    /(?:ами|ями|ого|его|ому|ему|ыми|ими|ным|ним|ная|ное|ные|ных|ной|ней|ский|ская|ское|ские|ских|ской|ского|ов|ев|ей|ам|ям|ах|ях|ом|ем|ой|ей|ия|ию|ии|ие|а|я|ы|и|е|у|ю|о)$/iu,
-    ""
-  );
-  return stem.length >= 3 ? stem : word;
-}
-
-function buildWorkerSearchOr(query) {
-  const raw = (query || "").trim();
-  const tokens = raw.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  if (!tokens.length) return "";
-
-  const cleanPhrase = tokens.join(" ");
-  const conditions = [];
-  const textFields = [
-    "name",
-    "publisher",
-    "info->>author",
-    "info->>series",
-    "info->>genre",
-  ];
-
-  if (cleanPhrase.length >= 2) {
-    for (const f of textFields) {
-      conditions.push(`${f}.ilike.*${cleanPhrase}*`);
-    }
-  }
-
-  if (tokens.length > 1) {
-    const fwd = `*${tokens.join("*")}*`;
-    const rev = `*${[...tokens].reverse().join("*")}*`;
-    conditions.push(`name.ilike.${fwd}`, `name.ilike.${rev}`);
-    conditions.push(`info->>author.ilike.${fwd}`, `info->>author.ilike.${rev}`);
-    conditions.push(`info->>series.ilike.${fwd}`, `info->>series.ilike.${rev}`);
-  }
-
-  const processedTokens = new Set();
-  for (const t of tokens) {
-    if (t.length >= 2) processedTokens.add(t);
-    const stem = getWorkerWordStem(t);
-    if (stem.length >= 3) processedTokens.add(stem);
-  }
-
-  for (const term of processedTokens) {
-    conditions.push(`name.ilike.*${term}*`);
-    conditions.push(`info->>author.ilike.*${term}*`);
-    conditions.push(`info->>series.ilike.*${term}*`);
-    if (term.length >= 3) {
-      conditions.push(`publisher.ilike.*${term}*`);
-      conditions.push(`info->>code.ilike.*${term}*`);
-      conditions.push(`info->>isbn.ilike.*${term}*`);
-    }
-  }
-
-  return `(${conditions.join(",")})`;
-}
-
-async function handleEnhanceImage(request, urlObj, ctx) {
+async function handleEnhanceImage(request, urlObj) {
   const sourceUrl = urlObj.searchParams.get("url") || "";
+  const titleHint = urlObj.searchParams.get("title") || "";
+  const jsonResponse = makeJsonResponse(request.headers.get("origin"));
   if (!sourceUrl) {
     return jsonResponse({ error: "Invalid image URL" }, 400);
   }
@@ -272,39 +287,20 @@ async function handleEnhanceImage(request, urlObj, ctx) {
 
   let resolved = resolveHighResImageUrl(sourceUrl);
 
-  // AST code pattern: ASE or AST followed by digits
   const astMatch = resolved.match(/(AS[ET]\d{6,18})/i);
   if (astMatch) {
     resolved = `https://cdn.ast.ru/v2/${astMatch[1].toUpperCase()}/COVER/cover1__w340.jpg`;
     return Response.redirect(resolved, 302);
   }
 
-  // Yandex Disk public view links
-  if (resolved.includes("disk.yandex.") || resolved.includes("disk.360.yandex.")) {
-    const cachedYandex = yandexPreviewCache.get(resolved);
-    if (cachedYandex && Date.now() - cachedYandex.time < 12 * 3600 * 1000) {
-      return Response.redirect(cachedYandex.url, 302);
+  if (isYandexDiskUrl(resolved)) {
+    const previewUrl = await resolveYandexDiskImageUrl(resolved, { titleHint });
+    if (previewUrl) {
+      return Response.redirect(previewUrl, 302);
     }
-
-    try {
-      const yApi = `https://cloud-api.yandex.net/v1/disk/public/resources?public_key=${encodeURIComponent(resolved)}&preview_size=L`;
-      const yRes = await fetch(yApi);
-      if (yRes.ok) {
-        const yData = await yRes.json();
-        const previewUrl = yData?.preview || yData?.file;
-        if (previewUrl) {
-          yandexPreviewCache.set(resolved, { url: previewUrl, time: Date.now() });
-          return Response.redirect(previewUrl, 302);
-        }
-      }
-    } catch {
-      // fallback
-    }
-
     return jsonResponse({ error: "Image not available on storage" }, 404);
   }
 
-  // Direct fast redirect for external HTTP images
   if (resolved.startsWith("http://") || resolved.startsWith("https://")) {
     return Response.redirect(resolved, 302);
   }
@@ -312,10 +308,73 @@ async function handleEnhanceImage(request, urlObj, ctx) {
   return jsonResponse({ error: "Could not load image" }, 404);
 }
 
+async function cachedPublicCatalogJson(request, env, ctx, buildPayloadFn) {
+  const edgeCache =
+    typeof globalThis.caches !== "undefined" && globalThis.caches?.default
+      ? globalThis.caches.default
+      : null;
+  const cacheKey = edgeCache ? new Request(request.url, { method: "GET" }) : null;
+
+  if (edgeCache && cacheKey) {
+    try {
+      const cached = await edgeCache.match(cacheKey);
+      if (cached) {
+        const etag = cached.headers.get("etag");
+        if (
+          etag &&
+          matchesIfNoneMatch(request.headers.get("if-none-match"), etag)
+        ) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              "Cache-Control":
+                "public, max-age=60, s-maxage=300, stale-while-revalidate=1800",
+              ETag: etag,
+            },
+          });
+        }
+        return cached;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const payload = await buildPayloadFn();
+  const bodyStr = JSON.stringify(payload);
+  const etag = await computeWeakSha256Etag(bodyStr);
+  const cacheControl =
+    "public, max-age=60, s-maxage=300, stale-while-revalidate=1800";
+
+  if (matchesIfNoneMatch(request.headers.get("if-none-match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        "Cache-Control": cacheControl,
+        ETag: etag,
+      },
+    });
+  }
+
+  const res = new Response(bodyStr, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": cacheControl,
+      ETag: etag,
+    },
+  });
+
+  if (edgeCache && cacheKey && ctx?.waitUntil) {
+    ctx.waitUntil(edgeCache.put(cacheKey, res.clone()));
+  }
+  return res;
+}
+
 export default {
   async scheduled(event, env, ctx) {
     syncProcessEnv(env);
-    const task = runScheduledCatalogActions();
+    const task = runScheduledCatalogActions(env);
     if (ctx?.waitUntil) {
       ctx.waitUntil(task);
     } else {
@@ -324,339 +383,684 @@ export default {
   },
 
   async fetch(request, env, ctx) {
-    syncProcessEnv(env);
+    try {
+      syncProcessEnv(env);
 
-    const urlObj = new URL(request.url);
-    const { pathname } = urlObj;
-    const method = request.method.toUpperCase();
+      const urlObj = new URL(request.url);
+      const { pathname } = urlObj;
+      const method = request.method.toUpperCase();
+      const requestOrigin = request.headers.get("origin");
+      const jsonResponse = makeJsonResponse(requestOrigin);
 
-    if (method === "GET" && pathname === "/health") {
-      return jsonResponse({ ok: true });
-    }
-
-    if (method === "POST" && pathname === "/api/warmup") {
-      return jsonResponse({ ready: true });
-    }
-
-    if (method === "GET" && pathname === "/api/enhance-image") {
-      return handleEnhanceImage(request, urlObj, ctx);
-    }
-
-    if (method === "GET" && pathname === "/api/catalog-status") {
-      return jsonResponse({
-        latest_catalog_update: "2026-10-30 16:44:35",
-        total_catalogs: 210,
-      });
-    }
-
-    if (method === "GET" && pathname === "/api/search-books") {
-      const q = urlObj.searchParams.get("q") ?? "";
-      try {
-        const orClause = buildWorkerSearchOr(q);
-        const targetUrl = q.trim() && orClause
-          ? `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&image=not.is.null&or=${encodeURIComponent(orClause)}&order=id.asc&limit=150`
-          : `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&image=not.is.null&order=id.asc&limit=100`;
-        const sRes = await fetch(targetUrl, {
+      if (method === "OPTIONS") {
+        const allowedOrigin = getAllowedCorsOrigin(requestOrigin);
+        return new Response(null, {
+          status: 204,
           headers: {
-            apikey: "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-            Authorization: "Bearer sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
+            "Access-Control-Allow-Origin": allowedOrigin,
+            Vary: "Origin",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS, PATCH, DELETE",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, apikey",
           },
         });
-        const rows = sRes.ok ? await sRes.json() : [];
-        return jsonResponse({ products: rows });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
       }
-    }
 
-    if (method === "GET" && pathname === "/api/book-details") {
-      const id = urlObj.searchParams.get("id");
-      try {
-        const targetUrl = id
-          ? `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&id=eq.${id}&limit=1`
-          : `https://qgxiisgzwcsevzyaoxvl.supabase.co/rest/v1/books?select=id,name,price,publisher,image,info&limit=1`;
-        const sRes = await fetch(targetUrl, {
-          headers: {
-            apikey: "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-            Authorization: "Bearer sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw",
-          },
-        });
-        const rows = sRes.ok ? await sRes.json() : [];
-        return jsonResponse({ product: rows[0] || null });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
+      if (pathname === "/api/catalog" || pathname === "/api/catalog/facets") {
+        const catalogRes = await handleCatalogRoute(
+          request,
+          env,
+          urlObj,
+          jsonResponse,
+        );
+        if (catalogRes) return catalogRes;
       }
-    }
 
-    if (method === "GET" && pathname === "/api/auth/find-by-email") {
-      const email = (urlObj.searchParams.get("email") || "").trim().toLowerCase();
-      const includePassword = urlObj.searchParams.get("includePassword") === "1";
-      if (!email) {
-        return jsonResponse({ error: "Missing email" }, 400);
-      }
-      try {
-        const secretKey =
-          env.SUPABASE_SECRET_KEY ||
-          env.VITE_SUPABASE_ANON_KEY;
-        const supabaseUrl =
-          env.SUPABASE_URL ||
-          env.VITE_SUPABASE_URL ||
-          "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-        const selectFields = includePassword
-          ? "id,firstName,lastName,email,password_hash,status,role"
-          : "id,firstName,lastName,email,status,role";
-        const targetUrl = `${supabaseUrl}/rest/v1/user?select=${selectFields}&email=ilike.${encodeURIComponent(email)}&limit=1`;
-        const sRes = await fetch(targetUrl, {
-          headers: {
-            apikey: secretKey,
-            Authorization: `Bearer ${secretKey}`,
-          },
-        });
-        const rows = sRes.ok ? await sRes.json() : [];
-        return jsonResponse({ user: rows[0] || null });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
-      }
-    }
-
-    if (method === "POST" && pathname === "/api/auth/register") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const {
-          firstName,
-          lastName,
-          email,
-          password_hash,
-          phone,
-          status = "user",
-          role = ["user"],
-        } = body || {};
-        if (!email || !password_hash) {
-          return jsonResponse({ error: "Missing required fields" }, 400);
+      // PostgREST-style Hasura proxy with authGuard + ETag + Edge Cache
+      if (
+        pathname.startsWith("/rest/v1/") ||
+        pathname.startsWith("/api/rest/v1/")
+      ) {
+        const authz = await authorizeRestRequest(request, env);
+        if (authz.response) {
+          return authz.response;
         }
-        const secretKey =
-          env.SUPABASE_SECRET_KEY ||
-          env.VITE_SUPABASE_ANON_KEY;
-        const supabaseUrl =
-          env.SUPABASE_URL ||
-          env.VITE_SUPABASE_URL ||
-          "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-        const targetUrl = `${supabaseUrl}/rest/v1/user`;
-        const sRes = await fetch(targetUrl, {
-          method: "POST",
-          headers: {
-            apikey: secretKey,
-            Authorization: `Bearer ${secretKey}`,
-            "Content-Type": "application/json",
-            Prefer: "return=representation",
-          },
-          body: JSON.stringify({
-            firstName: (firstName || "").trim(),
-            lastName: (lastName || "").trim(),
-            email: email.trim().toLowerCase(),
-            password_hash,
-            phone: Array.isArray(phone) ? phone : phone ? [phone] : [],
-            status,
-            role,
-          }),
-        });
+        const guardedRequest = authz.request || request;
+        const hasCookieOrAuth = Boolean(
+          guardedRequest.headers.get("authorization") ||
+            guardedRequest.headers.get("cookie")?.includes("litera_session="),
+        );
+        const edgeCache =
+          (method === "GET" || method === "HEAD") &&
+          authz.cacheable === true &&
+          !hasCookieOrAuth &&
+          typeof globalThis.caches !== "undefined" &&
+          globalThis.caches?.default
+            ? globalThis.caches.default
+            : null;
+        const edgeCacheKey = edgeCache
+          ? new Request(guardedRequest.url, { method: "GET" })
+          : null;
+
+        if (edgeCache && edgeCacheKey && method === "GET") {
+          try {
+            const cached = await edgeCache.match(edgeCacheKey);
+            if (cached) {
+              const etag = cached.headers.get("etag");
+              if (
+                etag &&
+                matchesIfNoneMatch(
+                  guardedRequest.headers.get("if-none-match"),
+                  etag,
+                )
+              ) {
+                return new Response(null, {
+                  status: 304,
+                  headers: {
+                    "Cache-Control":
+                      cached.headers.get("cache-control") ||
+                      "public, max-age=60, s-maxage=300",
+                    ETag: etag,
+                  },
+                });
+              }
+              const hitHeaders = new Headers(cached.headers);
+              hitHeaders.set("X-Worker-Edge-Cache", "HIT");
+              return new Response(cached.body, {
+                status: cached.status,
+                headers: hitHeaders,
+              });
+            }
+          } catch {
+            // ignore edge cache match error
+          }
+        }
+
+        const restResponse = await handleRestProxy(guardedRequest, env);
         if (
-          sRes.status === 409 ||
-          (await sRes.clone().text().catch(() => "")).includes("23505")
+          edgeCache &&
+          edgeCacheKey &&
+          method === "GET" &&
+          restResponse?.status === 200 &&
+          (restResponse.headers.get("cache-control") || "").includes("public")
         ) {
-          return jsonResponse({ error: "This email is already registered" }, 409);
+          if (ctx?.waitUntil) {
+            ctx.waitUntil(edgeCache.put(edgeCacheKey, restResponse.clone()));
+          }
         }
-        if (!sRes.ok) {
-          const errText = await sRes.text().catch(() => "");
-          return jsonResponse(
-            { error: "Could not create account", details: errText },
-            500,
-          );
-        }
-        const rows = await sRes.json();
-        return jsonResponse({ success: true, user: rows[0] || null });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
+        return restResponse;
       }
-    }
 
-    if (method === "POST" && pathname === "/api/litera-chat") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const isSse = request.headers.get("accept")?.includes("text/event-stream");
+      // Auth & admin user management routes
+      if (pathname.startsWith("/api/auth/") || pathname === "/api/admin/users") {
+        const authRes = await handleAuthRoute(request, env, urlObj, jsonResponse);
+        if (authRes) return authRes;
+      }
 
-        if (isSse) {
-          const encoder = new TextEncoder();
-          const { readable, writable } = new TransformStream();
-          const writer = writable.getWriter();
+      // Authoritative order creation & admin status routes
+      if (
+        pathname === "/api/orders" ||
+        pathname === "/api/admin/orders/status"
+      ) {
+        const orderRes = await handleOrderRoute(
+          request,
+          env,
+          urlObj,
+          ctx,
+          jsonResponse,
+        );
+        if (orderRes) return orderRes;
+      }
 
-          const runAsync = async () => {
-            try {
-              const onStatus = (status) => {
-                writer
+      // Owner-scoped customer/guest support inquiry routes
+      if (pathname.startsWith("/api/support/inquiry")) {
+        const supportRes = await handleSupportRoute(
+          request,
+          env,
+          urlObj,
+          jsonResponse,
+        );
+        if (supportRes) return supportRes;
+      }
+
+      // Centralized rate-limited transactional email routes
+      if (method === "POST" && pathname === "/api/email/send") {
+        return handleEmailSendRoute(request, env, jsonResponse);
+      }
+
+      if (method === "POST" && pathname === "/api/email/test") {
+        return handleEmailTestRoute(request, env, jsonResponse);
+      }
+
+      if (method === "POST" && pathname === "/api/moderate-feedback") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
+        }
+        const session = await getVerifiedSession(request, env);
+        if (!session) {
+          return jsonResponse({ error: "Authentication required" }, 401);
+        }
+        const body = await request.json().catch(() => null);
+        const rawText = typeof body?.text === "string" ? body.text.trim().slice(0, 4000) : "";
+        const safeText = isExternalAiDisabled(env)
+          ? rawText
+          : redactPiiForExternalAi(rawText);
+        const result = await moderateReview(safeText, env);
+        return jsonResponse(result, 200);
+      }
+
+      if (method === "GET" && pathname === "/health") {
+        return jsonResponse({ ok: true, store: "Litera" });
+      }
+
+      if (method === "POST" && pathname === "/api/warmup") {
+        return jsonResponse({ ready: true });
+      }
+
+      if (method === "GET" && pathname === "/api/enhance-image") {
+        return handleEnhanceImage(request, urlObj);
+      }
+
+      if (method === "GET" && pathname === "/api/catalog-status") {
+        return jsonResponse({
+          latest_catalog_update: "2026-10-30 16:44:35",
+          total_catalogs: 210,
+        });
+      }
+
+      if (method === "GET" && pathname === "/api/search-books") {
+        const q = urlObj.searchParams.get("q") ?? "";
+        try {
+          return await cachedPublicCatalogJson(request, env, ctx, async () => {
+            let rows;
+            if (q.trim()) {
+              const { mainPatterns, extraPatterns } = buildSearchBookPatterns(q);
+              if (mainPatterns.length > 0 || extraPatterns.length > 0) {
+                const data = await hasuraGraphQL(
+                  env,
+                  `query WorkerSearchBooks($pats: String!, $extra: String!) {
+                    search_books(
+                      args: {
+                        p_patterns_json: $pats
+                        p_extra_patterns_json: $extra
+                        p_require_image: true
+                        p_limit: 150
+                      }
+                    ) {
+                      id name price publisher image info
+                    }
+                  }`,
+                  {
+                    pats: JSON.stringify(mainPatterns),
+                    extra: JSON.stringify(extraPatterns),
+                  },
+                );
+                rows = data?.search_books || [];
+              } else {
+                const data = await hasuraGraphQL(
+                  env,
+                  `query WorkerFallbackBooks {
+                    books(where: { image: { _is_null: false } }, order_by: { id: asc }, limit: 100) {
+                      id name price publisher image info
+                    }
+                  }`,
+                );
+                rows = data?.books || [];
+              }
+            } else {
+              const data = await hasuraGraphQL(
+                env,
+                `query WorkerListBooks {
+                  books(where: { image: { _is_null: false } }, order_by: { id: asc }, limit: 100) {
+                    id name price publisher image info
+                  }
+                }`,
+              );
+              rows = data?.books || [];
+            }
+            return { products: rows };
+          });
+        } catch (err) {
+          return jsonResponse({ error: err.message }, 500);
+        }
+      }
+
+      if (method === "GET" && pathname === "/api/book-details") {
+        const id = urlObj.searchParams.get("id");
+        try {
+          return await cachedPublicCatalogJson(request, env, ctx, async () => {
+            let product = null;
+            if (id && /^\d+$/.test(String(id).trim())) {
+              const data = await hasuraGraphQL(
+                env,
+                `query WorkerBookDetails($id: bigint!) {
+                  books_by_pk(id: $id) {
+                    id name price publisher image info
+                  }
+                }`,
+                { id: Number(id) },
+              );
+              product = data?.books_by_pk || null;
+            } else if (!id) {
+              const data = await hasuraGraphQL(
+                env,
+                `query WorkerFirstBook {
+                  books(limit: 1) {
+                    id name price publisher image info
+                  }
+                }`,
+              );
+              product = data?.books?.[0] || null;
+            }
+            if (product) {
+              product = await enrichBookDescription(product, env, {
+                persist: true,
+                ctx,
+              });
+            }
+            return { product };
+          });
+        } catch (err) {
+          return jsonResponse({ error: err.message }, 500);
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/litera-chat") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
+        }
+        try {
+          const body = await request.json().catch(() => ({}));
+          const isSse = request.headers
+            .get("accept")
+            ?.includes("text/event-stream");
+
+          if (isSse) {
+            const encoder = new TextEncoder();
+            const { readable, writable } = new TransformStream();
+            const writer = writable.getWriter();
+
+            const runAsync = async () => {
+              try {
+                const onStatus = (status) => {
+                  writer
+                    .write(
+                      encoder.encode(
+                        `data: ${JSON.stringify({ type: "status", status })}\n\n`,
+                      ),
+                    )
+                    .catch(() => {});
+                };
+                const result = await processLiteraChat({ ...body, onStatus });
+                await writer.write(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "result", ...result })}\n\n`,
+                  ),
+                );
+              } catch {
+                await writer
                   .write(
                     encoder.encode(
-                      `data: ${JSON.stringify({ type: "status", status })}\n\n`,
+                      `data: ${JSON.stringify({
+                        type: "result",
+                        message:
+                          body?.language === "en"
+                            ? "Oops, it seems there was a minor connection glitch! 💜 Please try asking again."
+                            : "Ой, кажется, произошла небольшая заминка со связью! 💜 Пожалуйста, попробуйте отправить вопрос ещё раз.",
+                        emotion: "concerned",
+                        books: [],
+                      })}\n\n`,
                     ),
                   )
                   .catch(() => {});
-              };
-              const result = await processLiteraChat({ ...body, onStatus });
-              await writer.write(
-                encoder.encode(
-                  `data: ${JSON.stringify({ type: "result", ...result })}\n\n`,
-                ),
-              );
-            } catch (err) {
-              await writer
-                .write(
-                  encoder.encode(
-                    `data: ${JSON.stringify({
-                      type: "result",
-                      message:
-                        body?.language === "en"
-                          ? "Oops, it seems there was a minor connection glitch! 💜 Please try asking again."
-                          : "Ой, кажется, произошла небольшая заминка со связью! 💜 Пожалуйста, попробуйте отправить вопрос ещё раз.",
-                      emotion: "concerned",
-                      books: [],
-                    })}\n\n`,
-                  ),
-                )
-                .catch(() => {});
-            } finally {
-              await writer.close().catch(() => {});
-            }
-          };
+              } finally {
+                await writer.close().catch(() => {});
+              }
+            };
 
-          runAsync();
+            const chatPromise = runAsync();
+            if (ctx?.waitUntil) ctx.waitUntil(chatPromise);
 
-          return new Response(readable, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/event-stream; charset=utf-8",
-              "Cache-Control": "no-cache, no-transform",
-              Connection: "keep-alive",
-            },
-          });
-        }
+            return new Response(readable, {
+              status: 200,
+              headers: {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                Connection: "keep-alive",
+              },
+            });
+          }
 
-        const result = await processLiteraChat(body);
-        return jsonResponse(result);
-      } catch (err) {
-        return jsonResponse(
-          {
-            error: "Litera assistant failed to respond",
-            message: err.message,
-          },
-          500,
-        );
-      }
-    }
-
-    if (method === "POST" && pathname === "/api/litera-translate") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const result = await translateLiteraDialog({
-          messages: body?.messages,
-          targetLanguage: body?.targetLanguage,
-        });
-        return jsonResponse(result);
-      } catch (err) {
-        return jsonResponse({ translations: [], error: err.message }, 500);
-      }
-    }
-
-    if (method === "POST" && pathname === "/api/filter-inquiry-message") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const { text, language } = body || {};
-        const result = await filterInquiryMessageWithAI({ text, language });
-        return jsonResponse(result);
-      } catch (err) {
-        return jsonResponse(
-          {
-            allowed: false,
-            reason: "Ошибка проверки сообщения. Пожалуйста, попробуйте еще раз.",
-            message: err.message,
-          },
-          500,
-        );
-      }
-    }
-
-    if (method === "POST" && pathname === "/api/send-inquiry-email") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const { to, userName, subject, text, adminName } = body || {};
-        if (!to || !text) {
+          const result = await processLiteraChat(body);
+          return jsonResponse(result);
+        } catch (err) {
           return jsonResponse(
-            { error: "Missing required fields: to, text" },
-            400,
+            {
+              error: "Litera assistant failed to respond",
+              message: err.message,
+            },
+            500,
           );
         }
-        const result = await sendGuestInquiryEmail({
-          to,
-          userName,
-          subject,
-          text,
-          adminName,
-        });
-        return jsonResponse({ success: true, result });
-      } catch (err) {
-        return jsonResponse(
-          {
-            error: "Failed to send inquiry email",
-            message: err.message,
-          },
-          500,
-        );
       }
-    }
 
-    if (method === "GET" && pathname === "/api/actions-status") {
-      return jsonResponse({ actions: actionStatuses });
-    }
-
-    if (method === "POST" && pathname === "/api/run-action") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const actionId = body?.actionId;
-        const action = ACTIONS[actionId];
-        if (!action) {
-          return jsonResponse({ error: `Unknown action: ${actionId}` }, 400);
+      if (method === "POST" && pathname === "/api/litera-translate") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
         }
-        const runPromise = triggerSingleAction(actionId).catch(() => {});
-        if (ctx?.waitUntil) {
-          ctx.waitUntil(runPromise);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const result = await translateLiteraDialog({
+            messages: body?.messages,
+            targetLanguage: body?.targetLanguage,
+          });
+          return jsonResponse(result);
+        } catch (err) {
+          return jsonResponse({ translations: [], error: err.message }, 500);
         }
-        return jsonResponse({
-          success: true,
-          method: "auto-worker",
-          message: `Started ${action.name}`,
+      }
+
+      if (method === "POST" && pathname === "/api/filter-inquiry-message") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
+        }
+        try {
+          const body = await request.json().catch(() => ({}));
+          const { text, language } = body || {};
+          const result = await filterInquiryMessageWithAI({ text, language });
+          return jsonResponse(result);
+        } catch (err) {
+          return jsonResponse(
+            {
+              allowed: false,
+              reason:
+                "Ошибка проверки сообщения. Пожалуйста, попробуйте еще раз.",
+              message: err.message,
+            },
+            500,
+          );
+        }
+      }
+
+      // Privileged endpoints (protected by requirePrivilegedUser)
+      if (method === "POST" && pathname === "/api/send-inquiry-email") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
+        }
+        const auth = await requirePrivilegedUser(request, env);
+        if (auth.response) return auth.response;
+
+        try {
+          const body = await request.json().catch(() => ({}));
+          const { to, userName, subject, text, adminName } = body || {};
+          if (!to || !text) {
+            return jsonResponse(
+              { error: "Missing required fields: to, text" },
+              400,
+            );
+          }
+          const result = await sendEmailJsEmail({
+            to,
+            template: "inquiry_reply",
+            data: { userName, adminName, subject, text, language: "ru" },
+            env,
+          });
+          if (!result.success) {
+            return jsonResponse(
+              { error: result.error || "Failed to send inquiry email" },
+              result.statusCode || 502,
+            );
+          }
+          return jsonResponse({ success: true, result });
+        } catch (err) {
+          return jsonResponse(
+            { error: "Failed to send inquiry email", message: err.message },
+            500,
+          );
+        }
+      }
+
+      if (method === "GET" && pathname === "/api/actions-status") {
+        const auth = await requirePrivilegedUser(request, env);
+        if (auth.response) return auth.response;
+        return jsonResponse({ actions: actionStatuses });
+      }
+
+      if (method === "POST" && pathname === "/api/run-action") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
+        }
+        const auth = await requirePrivilegedUser(request, env);
+        if (auth.response) return auth.response;
+
+        try {
+          const body = await request.json().catch(() => ({}));
+          const actionId = body?.actionId;
+          const action = ACTIONS[actionId];
+          if (!action) {
+            return jsonResponse({ error: `Unknown action: ${actionId}` }, 400);
+          }
+          const runPromise = triggerSingleAction(actionId).catch(() => {});
+          if (ctx?.waitUntil) {
+            ctx.waitUntil(runPromise);
+          }
+          return jsonResponse({
+            success: true,
+            method: "auto-worker",
+            message: `Started ${action.name}`,
+          });
+        } catch (err) {
+          return jsonResponse({ error: err.message }, 500);
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/dedupe-books") {
+        if (!isSameOriginRequest(request)) {
+          return jsonResponse({ error: "Forbidden: cross-origin request" }, 403);
+        }
+        try {
+          const body = await request.json().catch(() => ({}));
+          const books = Array.isArray(body?.books) ? body.books : [];
+          return jsonResponse({ books });
+        } catch (err) {
+          return jsonResponse({ error: err.message }, 500);
+        }
+      }
+
+      if (pathname.startsWith("/api/")) {
+        return jsonResponse({ error: "Endpoint not found" }, 404);
+      }
+
+      // SEO & AI Discovery Endpoints
+      if ((method === "GET" || method === "HEAD") && pathname === "/robots.txt") {
+        const headers = new Headers({
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
         });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
+        applySecurityHeaders(headers);
+        return new Response(method === "HEAD" ? null : ROBOTS_TXT_BODY, {
+          status: 200,
+          headers,
+        });
       }
-    }
 
-    if (method === "POST" && pathname === "/api/dedupe-books") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const books = Array.isArray(body?.books) ? body.books : [];
-        return jsonResponse({ books });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
+      if ((method === "GET" || method === "HEAD") && pathname === "/llms.txt") {
+        const headers = new Headers({
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+          "Access-Control-Allow-Origin": "*",
+        });
+        applySecurityHeaders(headers);
+        return new Response(method === "HEAD" ? null : LLMS_TXT_BODY, {
+          status: 200,
+          headers,
+        });
       }
-    }
 
-    if (pathname.startsWith("/api/")) {
-      return jsonResponse({ error: "Not found" }, 404);
-    }
+      if (
+        (method === "GET" || method === "HEAD") &&
+        pathname === "/llms-full.txt"
+      ) {
+        const md = await buildLlmsFullTxt(env);
+        const headers = new Headers({
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Cache-Control": "public, max-age=1800, stale-while-revalidate=86400",
+          "Access-Control-Allow-Origin": "*",
+        });
+        applySecurityHeaders(headers);
+        return new Response(method === "HEAD" ? null : md, {
+          status: 200,
+          headers,
+        });
+      }
 
-    if (env?.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
+      if (
+        (method === "GET" || method === "HEAD") &&
+        pathname === "/catalog.json"
+      ) {
+        const payload = JSON.stringify(await buildCatalogJson(env));
+        const headers = new Headers({
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=1800, stale-while-revalidate=86400",
+          "Access-Control-Allow-Origin": "*",
+        });
+        applySecurityHeaders(headers);
+        return new Response(method === "HEAD" ? null : payload, {
+          status: 200,
+          headers,
+        });
+      }
 
-    return new Response("Not found", { status: 404 });
+      if (
+        (method === "GET" || method === "HEAD") &&
+        pathname === "/sitemap.xml"
+      ) {
+        const xml = await buildDynamicSitemapXml(env);
+        const headers = new Headers({
+          "Content-Type": "application/xml; charset=utf-8",
+          "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+        });
+        applySecurityHeaders(headers);
+        return new Response(method === "HEAD" ? null : xml, {
+          status: 200,
+          headers,
+        });
+      }
+
+      // Static assets & SPA shell with security headers, CSP, real 404, noindex & SSR meta
+      if (env?.ASSETS) {
+        let response = await env.ASSETS.fetch(request);
+        let rawContentType = response?.headers?.get("Content-Type") || "";
+        let isHtml = rawContentType.includes("text/html");
+
+        if (STATIC_ASSET_EXT_RE.test(pathname) && (isHtml || !response?.ok)) {
+          const headers = new Headers({
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          applySecurityHeaders(headers);
+          return new Response("Not found", { status: 404, headers });
+        }
+
+        if ((!response || !response.ok) && !STATIC_ASSET_EXT_RE.test(pathname)) {
+          response = await env.ASSETS.fetch(
+            new Request(new URL("/index.html", request.url), { method: "GET" }),
+          );
+          rawContentType =
+            response?.headers?.get("Content-Type") || "text/html; charset=utf-8";
+          isHtml = true;
+        }
+
+        if (response && response.ok) {
+          const headers = new Headers(response.headers);
+          if (pathname.startsWith("/assets/")) {
+            headers.set("Cache-Control", "public, max-age=31536000, immutable");
+          } else if (isHtml) {
+            headers.set("Cache-Control", "public, max-age=0, must-revalidate");
+          } else {
+            headers.set(
+              "Cache-Control",
+              "public, max-age=604800, stale-while-revalidate=86400",
+            );
+          }
+          applySecurityHeaders(headers, { includeCsp: isHtml });
+
+          if (!isHtml) {
+            return new Response(response.body, {
+              status: response.status,
+              statusText: response.statusText,
+              headers,
+            });
+          }
+
+          if (/\.html$/i.test(pathname) && pathname !== "/index.html") {
+            headers.set("X-Robots-Tag", "noindex, nofollow");
+            const standaloneBody = method === "HEAD" ? null : await response.text();
+            return new Response(standaloneBody, {
+              status: 200,
+              headers,
+            });
+          }
+
+          const bookMatch = /^\/book\/([^/]+)\/?$/i.exec(pathname);
+          let finalStatus = KNOWN_SPA_ROUTE_RE.test(pathname) ? 200 : 404;
+          let htmlBody = await response.text();
+
+          if (bookMatch) {
+            const book = await fetchBookForSeo(bookMatch[1], env);
+            const nhostCfg = resolveNhostConfig(env);
+            if (book) {
+              htmlBody = injectBookSeoIntoHtml(htmlBody, book, pathname);
+            } else if (
+              book === null &&
+              nhostCfg.graphqlUrl &&
+              nhostCfg.adminSecret
+            ) {
+              finalStatus = 404;
+            }
+          } else if (/^\/(?:featured|catalog)\/?$/i.test(pathname)) {
+            const items = await fetchPublicCatalogBooks(env, { limit: 150 });
+            htmlBody = injectCatalogSsrIntoHtml(htmlBody, pathname, items);
+          }
+
+          if (finalStatus === 200) {
+            const initialAnns = await fetchInitialAnnouncements(env);
+            if (Array.isArray(initialAnns)) {
+              const safeJson = JSON.stringify(initialAnns).replace(
+                /</g,
+                "\\u003c",
+              );
+              htmlBody = htmlBody.replace(
+                /<\/head>/i,
+                `  <script>window.__LITERA_INITIAL_ANNOUNCEMENTS__=${safeJson};</script>\n  </head>`,
+              );
+            }
+          }
+
+          if (finalStatus === 404 || NOINDEX_ROUTE_RE.test(pathname)) {
+            headers.set("X-Robots-Tag", "noindex, nofollow");
+          }
+
+          return new Response(method === "HEAD" ? null : htmlBody, {
+            status: finalStatus,
+            headers,
+          });
+        }
+        return response;
+      }
+
+      return new Response("Not found", { status: 404 });
+    } catch (err) {
+      console.error("Worker unhandled fetch error:", err);
+      return new Response(
+        JSON.stringify({
+          error: err?.message || "Internal server error",
+          code: "INTERNAL_SERVER_ERROR",
+        }),
+        {
+          status: 500,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        },
+      );
+    }
   },
 };

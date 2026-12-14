@@ -1,18 +1,17 @@
 import { Link } from "react-router";
-import { isLoggedIn } from "../../../utils/auth";
+import { useAuth } from "../../context/AuthContext";
 import { useLanguage } from "../../context/languageContext";
 
 export default function Footer() {
   const { t } = useLanguage();
-  const accountPath = isLoggedIn() ? "/profile" : "/login";
-  const accountLabel = isLoggedIn() ? t("nav.profile") : t("nav.login");
+  const { isLoggedIn } = useAuth();
+  const accountPath = isLoggedIn ? "/profile" : "/login";
+  const accountLabel = isLoggedIn ? t("nav.profile") : t("nav.login");
 
   const navigationLinks = [
     { to: "/", label: t("nav.home") },
+    { to: "/catalog", label: t("nav.catalog") },
     { to: "/featured", label: t("nav.bookPicks") },
-    { to: "/discount", label: t("nav.discount") },
-    { to: "/new", label: t("nav.newBooks") },
-    { to: "/testimonial", label: t("nav.testimonial") },
     { to: "/contacts", label: t("nav.contacts") },
   ];
 

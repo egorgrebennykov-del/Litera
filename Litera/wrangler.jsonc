@@ -4,11 +4,18 @@
   "main": "server/worker.js",
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
+  "keep_vars": true,
   "vars": {
-    "SUPABASE_URL": "https://qgxiisgzwcsevzyaoxvl.supabase.co",
-    "VITE_SUPABASE_URL": "https://qgxiisgzwcsevzyaoxvl.supabase.co",
-    "VITE_SUPABASE_ANON_KEY": "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw"
+    "NHOST_SUBDOMAIN": "obegxwkaubqkjhsjxnrs",
+    "NHOST_REGION": "eu-central-1",
+    "NHOST_GRAPHQL_URL": "https://obegxwkaubqkjhsjxnrs.graphql.eu-central-1.nhost.run/v1",
+    "VITE_NHOST_SUBDOMAIN": "obegxwkaubqkjhsjxnrs",
+    "VITE_NHOST_REGION": "eu-central-1"
   },
+  // Optional Cloudflare KV namespace for distributed session revocation & daily OTP rate-limiting:
+  // "kv_namespaces": [
+  //   { "binding": "SESSION_REVOCATION_KV", "id": "<kv-namespace-id>" }
+  // ],
   "triggers": {
     "crons": ["0 3 * * *"]
   },
@@ -16,9 +23,7 @@
     // Vite build output (npm run build)
     "directory": "./dist",
     "binding": "ASSETS",
-    // React Router: unknown paths (/contacts, /book/123, ...) fall back to index.html
-    "not_found_handling": "single-page-application",
-    // Route API and health check requests to the Cloudflare Worker first
-    "run_worker_first": ["/api/*", "/health"]
+    // Route all requests through the Cloudflare Worker so security headers, SSR SEO, API proxy & 404s work consistently
+    "run_worker_first": ["/*"]
   }
 }

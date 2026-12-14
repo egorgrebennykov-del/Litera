@@ -401,6 +401,15 @@
   padding: 0.4rem 0 !important;
 }
 
+.results__search-input::-webkit-search-cancel-button,
+.results__search-input::-webkit-search-decoration,
+.search__input::-webkit-search-cancel-button,
+.search__input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .results__search-clear {
   background: transparent;
   border: none;

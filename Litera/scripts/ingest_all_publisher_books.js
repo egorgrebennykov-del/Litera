@@ -2,21 +2,14 @@ import dotenv from "dotenv";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import * as XLSX from "xlsx";
+import { nhostGraphQL } from "../utils/nhostClient.js";
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.env") });
 
 const { readFile, utils } = XLSX?.default || XLSX;
-
-const SUPABASE_URL = "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY = "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-const headers = {
-  apikey: SUPABASE_KEY,
-  Authorization: `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json",
-  Prefer: "return=minimal",
-};
 
 const DEFAULT_RATE = 84.0;
 
@@ -33,14 +26,19 @@ function calcEur(rubVal) {
 
 async function insertBatch(books) {
   if (!books.length) return;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/books`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(books),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    console.warn(`[Batch Insert Error ${res.status}]:`, errText.slice(0, 150));
+  try {
+    await nhostGraphQL(
+      `
+        mutation IngestPublisherBooks($objects: [books_insert_input!]!) {
+          insert_books(objects: $objects) {
+            affected_rows
+          }
+        }
+      `,
+      { objects: books },
+    );
+  } catch (err) {
+    console.warn(`[Batch Insert Error]:`, err.message.slice(0, 150));
   }
 }
 
@@ -254,7 +252,7 @@ async function main() {
 
   console.log(`Total books prepared for insertion: ${booksToInsert.length}`);
 
-  // 4. Batch insert into Supabase in chunks of 50
+  // 4. Batch insert into Nhost in chunks of 50
   const BATCH_SIZE = 50;
   let inserted = 0;
   for (let i = 0; i < booksToInsert.length; i += BATCH_SIZE) {
@@ -262,11 +260,11 @@ async function main() {
     await insertBatch(chunk);
     inserted += chunk.length;
     if (inserted % 500 === 0 || inserted === booksToInsert.length) {
-      console.log(`[Supabase Ingestion] Inserted ${inserted} / ${booksToInsert.length} books...`);
+      console.log(`[Nhost Ingestion] Inserted ${inserted} / ${booksToInsert.length} books...`);
     }
   }
 
-  console.log(`\nSuccessfully ingested ${inserted} books into Supabase books table!`);
+  console.log(`\nSuccessfully ingested ${inserted} books into Nhost books table!`);
 }
 
 main().catch((err) => {

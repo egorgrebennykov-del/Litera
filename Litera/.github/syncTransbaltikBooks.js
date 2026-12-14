@@ -1,23 +1,16 @@
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
 import * as XLSX from 'xlsx';
+import { nhostGraphQL } from '../utils/nhostClient.js';
 
+dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.env') });
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 const xlsxObj = XLSX?.default || XLSX;
 const { readFile, utils } = xlsxObj;
-
-const SUPABASE_URL =
-  process.env.SUPABASE_URL ||
-  process.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-
-const SUPABASE_KEY =
-  process.env.SUPABASE_SECRET_KEY ||
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
 
 const DEFAULT_RATE = 84.0;
 
@@ -55,12 +48,16 @@ function downloadBinary(url, dest) {
 }
 
 async function updateExchangeRateInDb(rate) {
-  console.log(`[Sync] Updating exchange rate in Supabase: EUR/RUB = ${rate}`);
+  console.log(`[Sync] Updating exchange rate in Nhost: EUR/RUB = ${rate}`);
   try {
-    const checkRes = await fetch(`${SUPABASE_URL}/rest/v1/exchange_rate?limit=1`, {
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-    });
-    const rows = checkRes.ok ? await checkRes.json() : [];
+    const checkData = await nhostGraphQL(`
+      query SyncCheckRate {
+        exchange_rate(limit: 1) {
+          id
+        }
+      }
+    `);
+    const existingId = checkData?.exchange_rate?.[0]?.id;
     const payload = {
       base_currency: 'EUR',
       quote_currency: 'RUB',
@@ -69,26 +66,28 @@ async function updateExchangeRateInDb(rate) {
       updated_at: new Date().toISOString()
     };
 
-    if (rows && rows.length > 0 && rows[0].id) {
-      await fetch(`${SUPABASE_URL}/rest/v1/exchange_rate?id=eq.${rows[0].id}`, {
-        method: 'PATCH',
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
+    if (existingId) {
+      await nhostGraphQL(
+        `
+          mutation SyncUpdateRate($id: uuid!, $_set: exchange_rate_set_input!) {
+            update_exchange_rate_by_pk(pk_columns: { id: $id }, _set: $_set) {
+              id
+            }
+          }
+        `,
+        { id: existingId, _set: payload }
+      );
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/exchange_rate`, {
-        method: 'POST',
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
+      await nhostGraphQL(
+        `
+          mutation SyncInsertRate($object: exchange_rate_insert_input!) {
+            insert_exchange_rate_one(object: $object) {
+              id
+            }
+          }
+        `,
+        { object: payload }
+      );
     }
   } catch (err) {
     console.warn('[Sync] Could not update exchange rate in DB:', err.message);
@@ -430,30 +429,25 @@ export async function syncTransbaltik() {
   const uniqueBooks = Array.from(uniqueMap.values());
   console.log(`[Sync] Unique books to insert: ${uniqueBooks.length}`);
 
-  // 6. Batch upsert into Supabase `books` table
+  // 6. Batch insert into Nhost `books` table
   const BATCH_SIZE = 100;
   let insertedCount = 0;
 
   for (let i = 0; i < uniqueBooks.length; i += BATCH_SIZE) {
     const chunk = uniqueBooks.slice(i, i + BATCH_SIZE);
     try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/books`, {
-        method: 'POST',
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=minimal'
-        },
-        body: JSON.stringify(chunk)
-      });
-      if (res.ok) {
-        insertedCount += chunk.length;
-        console.log(`[Sync] Inserted batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(uniqueBooks.length / BATCH_SIZE)} (${insertedCount}/${uniqueBooks.length})`);
-      } else {
-        const errText = await res.text();
-        console.warn(`[Sync] Batch insert warning (${res.status}):`, errText);
-      }
+      await nhostGraphQL(
+        `
+          mutation SyncInsertBooks($objects: [books_insert_input!]!) {
+            insert_books(objects: $objects) {
+              affected_rows
+            }
+          }
+        `,
+        { objects: chunk }
+      );
+      insertedCount += chunk.length;
+      console.log(`[Sync] Inserted batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(uniqueBooks.length / BATCH_SIZE)} (${insertedCount}/${uniqueBooks.length})`);
     } catch (err) {
       console.warn(`[Sync] Batch insert error:`, err.message);
     }

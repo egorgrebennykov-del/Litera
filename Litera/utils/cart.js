@@ -1,18 +1,8 @@
 import { getCookieUser, logout } from "./auth.js";
 import getExchangeRate, { DEFAULT_RATE } from "./getExchangeRate.js";
+import { restUrl } from "./restBase.js";
 
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||
-  "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const TABLE_URL = `${SUPABASE_URL}/rest/v1/cart`;
-const KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-const headers = {
-  apikey: KEY,
-  Authorization: `Bearer ${KEY}`,
-  "Content-Type": "application/json",
-};
+const TABLE_URL = restUrl("cart");
 
 async function getRate() {
   try {
@@ -30,21 +20,26 @@ function requireUserId(userId) {
   return id;
 }
 
-async function request(url, options = {}) {
-  const response = await fetch(url, {
-    ...options,
-    headers: { ...headers, ...options.headers },
+async function fetchCartJson(url, init = {}) {
+  const res = await fetch(url, {
+    credentials: "same-origin",
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init.headers || {}),
+    },
   });
-  const body = await response.json().catch(() => null);
-  if (!response.ok) {
-    const errorMsg = `${body?.message || ""} ${body?.details || ""} ${body?.hint || ""}`;
-    if (errorMsg.includes("cart_user_id_fkey") || response.status === 409) {
-      logout();
-      throw new Error("Your session has expired. Please sign in again.");
-    }
-    throw new Error(body?.message ?? body?.hint ?? "Could not access the cart");
+  const payload = await res.json().catch(() => null);
+  if (res.status === 401) {
+    logout();
+    throw new Error("Your session has expired. Please sign in again.");
   }
-  return body;
+  if (!res.ok) {
+    throw new Error(
+      payload?.error || payload?.message || "Could not access the cart",
+    );
+  }
+  return payload;
 }
 
 export async function getCart(userId = getCookieUser()?.id) {
@@ -54,8 +49,8 @@ export async function getCart(userId = getCookieUser()?.id) {
     user_id: `eq.${id}`,
     order: "id.desc",
   });
-  const rows = (await request(`${TABLE_URL}?${params}`)) ?? [];
-  return rows;
+  const rows = await fetchCartJson(`${TABLE_URL}?${params}`);
+  return Array.isArray(rows) ? rows : [];
 }
 
 export async function getCartItem(url, userId = getCookieUser()?.id) {
@@ -66,8 +61,8 @@ export async function getCartItem(url, userId = getCookieUser()?.id) {
     link: `eq.${url}`,
     limit: "1",
   });
-  const rows = await request(`${TABLE_URL}?${params}`);
-  return rows?.[0] ?? null;
+  const rows = await fetchCartJson(`${TABLE_URL}?${params}`);
+  return Array.isArray(rows) ? (rows[0] ?? null) : null;
 }
 
 export async function hasCartItem(url, userId = getCookieUser()?.id) {
@@ -80,7 +75,6 @@ export async function addToCart(book, userId = getCookieUser()?.id) {
   if (!Number.isFinite(rawPrice)) rawPrice = 0;
 
   let finalPrice = rawPrice;
-  // If price is given in RUB, convert to EUR
   if (book.currency === "RUB" || (book.currency !== "EUR" && finalPrice > 100)) {
     const rate = await getRate();
     finalPrice = Math.round((finalPrice / rate) * 100) / 100;
@@ -90,16 +84,18 @@ export async function addToCart(book, userId = getCookieUser()?.id) {
 
   const bookUrl = book.url || (book.id ? `/book/${book.id}` : "");
 
-  const params = new URLSearchParams({
+  const existingParams = new URLSearchParams({
     select: "id,link,price,user_id,image,title,shop,quantity",
     user_id: `eq.${id}`,
     link: `eq.${bookUrl}`,
     limit: "1",
   });
-  const existing = await request(`${TABLE_URL}?${params}`);
-  if (existing?.length) return existing[0];
+  const existing = await fetchCartJson(`${TABLE_URL}?${existingParams}`);
+  if (Array.isArray(existing) && existing.length > 0) {
+    return existing[0];
+  }
 
-  const inserted = await request(TABLE_URL, {
+  const inserted = await fetchCartJson(TABLE_URL, {
     method: "POST",
     headers: { Prefer: "return=representation" },
     body: JSON.stringify({
@@ -112,7 +108,7 @@ export async function addToCart(book, userId = getCookieUser()?.id) {
       quantity: Math.max(1, Math.floor(Number(book.quantity) || 1)),
     }),
   });
-  return inserted?.[0] ?? null;
+  return Array.isArray(inserted) ? (inserted[0] ?? null) : inserted;
 }
 
 export async function updateCartQuantity(
@@ -126,7 +122,7 @@ export async function updateCartQuantity(
     id: `eq.${cartItemId}`,
     user_id: `eq.${id}`,
   });
-  await request(`${TABLE_URL}?${params}`, {
+  await fetchCartJson(`${TABLE_URL}?${params}`, {
     method: "PATCH",
     body: JSON.stringify({ quantity: nextQuantity }),
   });
@@ -139,7 +135,9 @@ export async function removeFromCart(cartItemId, userId = getCookieUser()?.id) {
     id: `eq.${cartItemId}`,
     user_id: `eq.${id}`,
   });
-  await request(`${TABLE_URL}?${params}`, { method: "DELETE" });
+  await fetchCartJson(`${TABLE_URL}?${params}`, {
+    method: "DELETE",
+  });
 }
 
 export async function clearCart(userId = getCookieUser()?.id) {
@@ -147,5 +145,7 @@ export async function clearCart(userId = getCookieUser()?.id) {
   const params = new URLSearchParams({
     user_id: `eq.${id}`,
   });
-  await request(`${TABLE_URL}?${params}`, { method: "DELETE" });
+  await fetchCartJson(`${TABLE_URL}?${params}`, {
+    method: "DELETE",
+  });
 }

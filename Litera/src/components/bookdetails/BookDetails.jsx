@@ -3,11 +3,11 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from "reac
 import getBookDetails from "../../../utils/getBookDetails";
 import getExchangeRate from "../../../utils/getExchangeRate";
 import { addToCart, getCartItem, removeFromCart } from "../../../utils/cart";
-import { getCookieUser, isLoggedIn, isPrivileged } from "../../../utils/auth";
 import BookImage from "../common/BookImage";
 import decodeHtmlEntities from "../../../utils/decodeHtmlEntities";
 import extractBookMetadata from "../../../utils/extractBookMetadata";
 import { useLanguage } from "../../context/languageContext";
+import { useAuth } from "../../context/AuthContext";
 import "./BookDetails.css";
 
 const HIDDEN_PROPERTIES =
@@ -141,6 +141,7 @@ const formatPrice = (value, currency, language) =>
 
 export default function BookDetails() {
   const { language, t } = useLanguage();
+  const { user, isLoggedIn: loggedIn, isPrivileged: isPriv } = useAuth();
   const [params] = useSearchParams();
   const { bookId } = useParams();
   const url = params.get("url") ?? (bookId ? decodeURIComponent(bookId) : "");
@@ -149,30 +150,23 @@ export default function BookDetails() {
   const preview = state?.book;
   const searchQuery = params.get("q") ?? state?.query;
   const fromHome = state?.fromHome || params.get("source") === "home";
+  const fromCatalog = state?.fromCatalog || params.get("source") === "catalog";
   const fromBookPicks = params.get("source") === "book-picks";
-  const fromNew = state?.fromNew || params.get("source") === "new";
   const fromSearch = state?.fromSearch || params.get("source") === "search" || Boolean(searchQuery);
-  const backTo = state?.fromCart
-    ? "/cart"
-    : state?.fromDiscount
-      ? "/discount"
-      : fromBookPicks
-        ? "/featured"
-        : fromNew
-          ? "/new"
-        : fromHome
-          ? "/"
-          : searchQuery
-            ? `/search?q=${encodeURIComponent(searchQuery)}`
-            : "/";
 
   const handleBack = () => {
     if (state?.fromCart) {
       navigate("/cart", { state: { restoreCartScroll: true } });
       return;
     }
-    if (state?.fromDiscount) {
-      navigate("/discount", { state: { restoreDiscountScroll: true } });
+    if (fromCatalog) {
+      const savedSearch =
+        state?.catalogSearch ??
+        sessionStorage.getItem("kazbook-catalog-search") ??
+        "";
+      navigate(`/catalog${savedSearch}`, {
+        state: { restoreCatalogScroll: true },
+      });
       return;
     }
     if (fromHome) {
@@ -181,10 +175,6 @@ export default function BookDetails() {
     }
     if (fromBookPicks) {
       navigate("/featured", { state: { restoreFeaturedScroll: true } });
-      return;
-    }
-    if (fromNew) {
-      navigate("/new", { state: { restoreNewScroll: true } });
       return;
     }
     if (searchQuery || fromSearch) {
@@ -236,9 +226,9 @@ export default function BookDetails() {
   }, [url]);
 
   useEffect(() => {
-    if (!url || !isLoggedIn()) return;
+    if (!url || !loggedIn || !user?.id) return;
     let cancelled = false;
-    getCartItem(url, getCookieUser()?.id)
+    getCartItem(url, user.id)
       .then(
         (item) =>
           !cancelled &&
@@ -248,7 +238,7 @@ export default function BookDetails() {
     return () => {
       cancelled = true;
     };
-  }, [url]);
+  }, [url, loggedIn, user?.id]);
 
   const addedToCart = cartStatus.url === url && cartStatus.exists;
 
@@ -438,7 +428,7 @@ export default function BookDetails() {
   );
 
   const handleToggleCart = async () => {
-    if (!isLoggedIn()) {
+    if (!loggedIn) {
       navigate("/cart");
       return;
     }
@@ -534,7 +524,7 @@ export default function BookDetails() {
 
           <div className="book__info">
             <div className="book__badges">
-              {isPrivileged() && preview?.store && (
+              {isPriv && preview?.store && (
                 <span className="book__badge">{preview.store}</span>
               )}
               {product?.availability && (
@@ -668,7 +658,15 @@ export default function BookDetails() {
             {cleanDescription && (
               <div className="book__section">
                 <h2 className="book__heading">{t("book.about")}</h2>
-                <p className="book__description">{cleanDescription}</p>
+                {cleanDescription
+                  .split(/\n\s*\n/)
+                  .map((para) => para.trim())
+                  .filter(Boolean)
+                  .map((para, idx) => (
+                    <p className="book__description" key={idx}>
+                      {para}
+                    </p>
+                  ))}
               </div>
             )}
 

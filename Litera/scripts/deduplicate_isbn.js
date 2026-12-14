@@ -1,43 +1,21 @@
-import fs from 'node:fs';
-import https from 'node:https';
+import dotenv from "dotenv";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+import { nhostGraphQL } from "../utils/nhostClient.js";
 
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-
-const SUPABASE_URL = "https://qgxiisgzwcsevzyaoxvl.supabase.co";
-const SUPABASE_KEY = "sb_publishable_b9UI3PiZhUvPTcroS9oMOg_NyHBwtxw";
-
-function fetchJson(url, options = {}) {
-  return new Promise((resolve, reject) => {
-    https.get(url, {
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-        ...(options.headers || {})
-      },
-      rejectUnauthorized: false
-    }, (res) => {
-      let data = '';
-      res.on('data', c => data += c);
-      res.on('end', () => {
-        try {
-          resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(data) });
-        } catch (e) {
-          resolve({ status: res.statusCode, headers: res.headers, text: data });
-        }
-      });
-    }).on('error', reject);
-  });
-}
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.env") });
 
 function cleanIsbn(val) {
-  if (!val) return '';
-  const cleaned = String(val).replace(/[^0-9X]/gi, '').toUpperCase();
+  if (!val) return "";
+  const cleaned = String(val).replace(/[^0-9X]/gi, "").toUpperCase();
   if (cleaned.length === 10 || cleaned.length === 13) return cleaned;
-  return '';
+  return "";
 }
 
 async function run() {
-  console.log("Analyzing books with ISBN in database...");
+  console.log("Analyzing books with ISBN in Nhost database...");
 
   // Fetch in pages of 1000
   let page = 0;
@@ -46,15 +24,29 @@ async function run() {
   const allBooks = [];
 
   while (hasMore) {
-    const url = `${SUPABASE_URL}/rest/v1/books?select=id,price,publisher,name,image,info&limit=${pageSize}&offset=${page * pageSize}`;
-    const res = await fetchJson(url);
-    if (!res.json || res.json.length === 0) {
+    const data = await nhostGraphQL(
+      `
+        query FetchBooksPage($limit: Int!, $offset: Int!) {
+          books(order_by: { id: asc }, limit: $limit, offset: $offset) {
+            id
+            price
+            publisher
+            name
+            image
+            info
+          }
+        }
+      `,
+      { limit: pageSize, offset: page * pageSize },
+    );
+    const rows = data?.books || [];
+    if (rows.length === 0) {
       hasMore = false;
       break;
     }
-    allBooks.push(...res.json);
-    console.log(`Fetched page ${page + 1}: ${res.json.length} books (total: ${allBooks.length})`);
-    if (res.json.length < pageSize) {
+    allBooks.push(...rows);
+    console.log(`Fetched page ${page + 1}: ${rows.length} books (total: ${allBooks.length})`);
+    if (rows.length < pageSize) {
       hasMore = false;
       break;
     }
@@ -81,7 +73,7 @@ async function run() {
   const toDeleteIds = [];
   let duplicateGroupsCount = 0;
 
-  for (const [isbn, list] of isbnGroups.entries()) {
+  for (const [, list] of isbnGroups.entries()) {
     if (list.length > 1) {
       duplicateGroupsCount++;
       // Sort by price ascending, then prefer one with image, then lowest id
@@ -96,7 +88,6 @@ async function run() {
         return a.id - b.id;
       });
 
-      const winner = list[0];
       const losers = list.slice(1);
       for (const loser of losers) {
         toDeleteIds.push(loser.id);
@@ -109,32 +100,25 @@ async function run() {
 
   if (toDeleteIds.length > 0) {
     console.log(`Deleting ${toDeleteIds.length} duplicate books in batches...`);
-    // Delete in batches of 100
     const batchSize = 100;
     let deletedCount = 0;
     for (let i = 0; i < toDeleteIds.length; i += batchSize) {
       const chunk = toDeleteIds.slice(i, i + batchSize);
-      const delUrl = `${SUPABASE_URL}/rest/v1/books?id=in.(${chunk.join(',')})`;
-      const delRes = await new Promise((resolve, reject) => {
-        const req = https.request(delUrl, {
-          method: 'DELETE',
-          headers: {
-            apikey: SUPABASE_KEY,
-            Authorization: `Bearer ${SUPABASE_KEY}`
-          },
-          rejectUnauthorized: false
-        }, (res) => {
-          resolve(res.statusCode);
-        });
-        req.on('error', reject);
-        req.end();
-      });
-
-      if (delRes >= 200 && delRes < 300) {
+      try {
+        await nhostGraphQL(
+          `
+            mutation DeleteDuplicateBooks($ids: [bigint!]!) {
+              delete_books(where: { id: { _in: $ids } }) {
+                affected_rows
+              }
+            }
+          `,
+          { ids: chunk },
+        );
         deletedCount += chunk.length;
         console.log(`Deleted batch ${Math.floor(i / batchSize) + 1}: ${deletedCount}/${toDeleteIds.length}`);
-      } else {
-        console.warn(`Delete batch failed with status ${delRes}`);
+      } catch (err) {
+        console.warn(`Delete batch failed:`, err.message);
       }
     }
     console.log(`🎉 Finished ISBN deduplication! Deleted ${deletedCount} higher-priced duplicates.`);

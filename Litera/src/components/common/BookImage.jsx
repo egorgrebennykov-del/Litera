@@ -36,7 +36,10 @@ export default function BookImage({
     [effectiveTitle, author, publisher, series, id]
   );
 
-  const initialEnhanced = useMemo(() => enhancedImageUrl(src), [src]);
+  const initialEnhanced = useMemo(
+    () => enhancedImageUrl(src, { title: effectiveTitle }),
+    [src, effectiveTitle],
+  );
   const currentSrc = overrideSrc ?? (initialEnhanced || fallbackSvg);
   const isDataUri = Boolean(currentSrc?.startsWith("data:"));
 
